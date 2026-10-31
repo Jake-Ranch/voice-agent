@@ -1,9 +1,9 @@
 # Voice-agent 模拟器冒烟测试：每次提交前必跑。
 # 用 PowerShell 7 运行（中文断言依赖 UTF-8）：
-#   在 pwsh 里执行: & 'C:\MyDIY\58iosmaid\emulator-test.ps1'
+#   在 pwsh 里执行: & 'C:\MyDIY\59iosmaid\emulator-test.ps1'
 $ErrorActionPreference = 'Continue'
-$adb = 'C:\MyDIY\58iosmaid\android-sdk\platform-tools\adb.exe'
-$apk = 'C:\MyDIY\58iosmaid\voice-agent\app\build\outputs\apk\debug\app-debug.apk'
+$adb = 'C:\MyDIY\59iosmaid\android-sdk\platform-tools\adb.exe'
+$apk = 'C:\MyDIY\59iosmaid\voice-agent\app\build\outputs\apk\debug\app-debug.apk'
 $pkg = 'io.github.jakeranch.voiceagent'
 $fail = 0
 function Check($name, $ok) {
