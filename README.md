@@ -1,6 +1,6 @@
-# 语音管家 · voice-agent
+# 小悉 · Aide —— Android 语音管家
 
-> **说一句「小助手，打开高德搜一下紫金港」，手机自己点。**
+> **说一句「小悉小悉，打开高德搜一下紫金港」，手机自己点。**
 > 本地唤醒 + 离线识别（sherpa-onnx / SenseVoice）+ 大模型决策（DeepSeek）+ 无障碍服务执行。
 
 [![Android](https://github.com/Jake-Ranch/voice-agent/actions/workflows/android.yml/badge.svg)](https://github.com/Jake-Ranch/voice-agent/actions/workflows/android.yml)
@@ -22,7 +22,7 @@
 
 | 你说 | 它做 |
 |---|---|
-| 「小助手，35 分钟后叫我」 | 直接 `set_alarm`，不打开时钟 App |
+| 「小悉，35 分钟后叫我」 | 直接 `set_alarm`，不打开时钟 App |
 | 「打开微信，给张三发消息说明天开会」 | `open_app` → `tap` → `type` → `enter` |
 | 「记一下周三下午三点开会」 | 换算成完整时间写入日历 |
 | 「记住我不吃香菜」 | 存进长期记忆，之后每轮自动带上 |
@@ -122,9 +122,9 @@ gradle :app:assembleDebug
 
 1. 安装后打开 App，授予**麦克风**与**通知**权限。
 2. 设置里填 **DeepSeek API Key**（`brain_endpoint` 可换成任何 OpenAI 兼容服务）。
-3. 唤醒词默认「小助手」，可改（支持多个，逗号分隔）。
-4. 系统设置 → **无障碍** → 打开「语音管家操作」——这是它动手的前提。
-5. 可选：系统设置 → 输入法 → 启用「语音管家键盘」，用于给自绘搜索框注入文字。
+3. 唤醒词默认「小悉」，可改（支持多个，逗号分隔）。
+4. 系统设置 → **无障碍** → 打开「小悉操作」——这是它动手的前提。
+5. 可选：系统设置 → 输入法 → 启用「小悉输入法」，用于给自绘搜索框注入文字。
 6. 可选：局域网控制台。服务默认监听 `8765`，电脑浏览器打开 `http://手机IP:8765`，可以看对话、发指令、看日志。
 
 > 模拟器调试：`gradle :app:assembleDebug -PexportService=true` 才会把常驻服务 export 出去（手机上保持 `false`）。

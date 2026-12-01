@@ -68,7 +68,7 @@
         <service
             android:name=".HandsService"
             android:exported="true"
-            android:label="小千操作"
+            android:label="小悉操作"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
@@ -81,7 +81,7 @@
         <service
             android:name=".QianIme"
             android:exported="true"
-            android:label="小千输入法"
+            android:label="小悉输入法"
             android:permission="android.permission.BIND_INPUT_METHOD">
             <intent-filter>
                 <action android:name="android.view.InputMethod" />
