@@ -42,9 +42,11 @@ object Brain {
         {"action":"remember","text":"要长期记住的事"} 存进长期记忆（主人的偏好/事实，以后每轮都会带上）
         {"action":"forget","text":"要忘掉的那条记忆原文"} 删掉一条过时/记错的长期记忆
         {"action":"wrong","text":"为什么点错了"} 发现进错页面/点错了：会记进错题本并自动退回上一步
+        {"action":"plan","steps":["第一步","第二步"]} 先给 2~5 步的简短计划（只做规划，不执行）
         规则：
         - 语音识别有同音错别字（如“紫金港”听成“紫荆港”），按上下文纠错后再执行；
         - 一轮只做一个动作，做完看下一轮屏幕再决定；
+        - 需要跨应用、多步骤的任务，第一步先用 plan 给出 2~5 步计划，之后按计划推进；
         - 屏幕树每行是：文字 (x,y) #资源id [可点] [可输入]，坐标是 0~1 比例；优先用 tap_text / tap_id，都不行才用 tap_xy；
         - 微信发消息：先在微信里搜联系人→进聊天→用 send 动作一步输入并发送；发文件走聊天框的“+”→“文件”；
         - 页面全是图片没有文字、或者点了两次没变化时，用 look 动作让视觉模型判断；
@@ -56,8 +58,19 @@ object Brain {
         - 回答要短，口语化。
     """.trimIndent()
 
-    /** 返回模型输出的 JSON 字符串；失败返回 null。 */
-    fun ask(apiKey: String, userPrompt: String): String? = chat(apiKey, SYSTEM_PROMPT, userPrompt)
+    /** 返回模型输出的 JSON 字符串；失败返回 null。网络抖动自动重试两次。 */
+    fun ask(apiKey: String, userPrompt: String): String? {
+        var last: String? = null
+        repeat(3) { attempt ->
+            last = chat(apiKey, SYSTEM_PROMPT, userPrompt)
+            if (last != null) return last
+            if (attempt < 2) {
+                LogBus.log("大脑调用失败，重试第 " + (attempt + 1) + " 次")
+                Thread.sleep(500L * (attempt + 1))
+            }
+        }
+        return last
+    }
 
     /** 从一句话里抽取结构化信息（联系人/内容/时间等），返回 JSON 字符串。 */
     fun extract(apiKey: String, schemaPrompt: String, userText: String): String? {

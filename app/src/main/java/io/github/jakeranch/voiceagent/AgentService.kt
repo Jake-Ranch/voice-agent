@@ -865,6 +865,8 @@ class AgentService : Service() {
         var rollbacks = 0
         // 连续"看截图"次数：视觉模型一直点不动时不能无限循环
         var lookStreak = 0
+        // 模型自己给的短期计划（像成熟 agent 的 todo）
+        var plan = mutableListOf<String>()
         for (step in 1..MAX_STEPS) {
             if (abortFlag) {
                 abortFlag = false
@@ -896,20 +898,29 @@ class AgentService : Service() {
             }
 
             val prompt = buildString {
+                append("现在：").append(nowText()).append("\n")
                 append("主人指令：${cmd}\n")
                 if (wantSend) append("（主人说了“发送”，能发就发）\n")
                 append("当前应用：${pkg}\n")
-                append("已完成步骤：${history.ifBlank { "无" }}\n")
-                val mem = MemoryStore.promptBlock(this@AgentService)
-                if (mem.isNotBlank()) append("主人的长期记忆（必须遵守）：\n").append(mem).append("\n")
+                append("已完成步骤：\n").append(compactHistory(history)).append("\n")
+                if (plan.isNotEmpty()) {
+                    append("我的计划：\n")
+                    plan.forEachIndexed { i, s -> append("  ").append(i + 1).append(") ").append(s).append("\n") }
+                }
+                val mem = MemoryStore.relevant(this@AgentService, cmd).joinToString("\n") { "- " + it.text }
+                if (mem.isNotBlank()) append("相关长期记忆（必须遵守）：\n").append(mem).append("\n")
                 val avoid = MistakeStore.hintFor(this@AgentService, pkg, screen)
                 if (avoid.isNotBlank()) {
                     append("⚠️ 这个页面上这些做法以前失败过，别再重复：\n").append(avoid).append("\n")
                 }
                 append(hint)
-                append("当前屏幕文字（${screen.length} 字）：\n")
-                append(screen)
+                append("当前屏幕文字（${screen.length} 字，已按预算裁剪）：\n")
+                append(budgetScreen(screen))
             }
+            LogBus.log(
+                "上下文：屏幕 " + screen.length + "→" + budgetScreen(screen).length +
+                    " 字，历史 " + compactHistory(history).length + " 字，计划 " + plan.size + " 步",
+            )
             val reply = Brain.ask(key, prompt)
             if (reply == null) {
                 speak("大脑没有回应，检查一下网络")
@@ -943,6 +954,17 @@ class AgentService : Service() {
                 }
                 history.append("步骤${step}：要记的内容是空的\n")
                 continue
+            }
+            // 先出计划：像成熟 agent 的 todo，后续每步都带着它
+            if (action == "plan") {
+                val arr = obj.optJSONArray("steps")
+                if (arr != null && arr.length() > 0) {
+                    plan = (0 until arr.length()).map { arr.optString(it) }
+                        .filter { it.isNotBlank() }.toMutableList()
+                    history.append("计划：" + plan.joinToString(" → ") + "\n")
+                    LogBus.log("计划：" + plan.joinToString(" → "))
+                    continue
+                }
             }
             // 模型自己发现点错了：记下来 + 自动退回，下次不再这么点
             if (action == "wrong") {
@@ -983,7 +1005,10 @@ class AgentService : Service() {
             lookStreak = 0
             // 同一动作重复三次直接放弃
             val actKey = action + obj.optString("text") + obj.optDouble("x") + obj.optDouble("y")
-            if (actKey == lastAction) sameCount++ else sameCount = 0
+            if (actKey == lastAction) {
+                sameCount++
+                if (sameCount == 2) history.append("（注意：同一个动作已经重复两次，下一步必须换做法）\n")
+            } else sameCount = 0
             lastAction = actKey
             if (sameCount >= 3) {
                 if (rollbacks < MAX_ROLLBACKS) {
@@ -1478,6 +1503,26 @@ class AgentService : Service() {
         val m = Regex("(\\d{1,2})\\s*点").find(cmd) ?: return null
         val h = m.groupValues[1].toIntOrNull() ?: return null
         return if (h in 1..12) h else null
+    }
+
+    private fun nowText(): String =
+        java.text.SimpleDateFormat("yyyy年M月d日 EEEE HH:mm", java.util.Locale.CHINA)
+            .format(java.util.Date())
+
+    /** 历史太长会吃掉上下文：保留开头目标和最近 8 步。 */
+    private fun compactHistory(h: StringBuilder): String {
+        val lines = h.toString().trim().split("\n").filter { it.isNotBlank() }
+        if (lines.isEmpty()) return "无"
+        if (lines.size <= 10) return lines.joinToString("\n")
+        return (lines.take(2) + "……（中间省略 " + (lines.size - 10) + " 步）……" + lines.takeLast(8))
+            .joinToString("\n")
+    }
+
+    /** 屏幕树按预算裁剪，避免一步就把上下文撑爆。 */
+    private fun budgetScreen(screen: String): String {
+        val clean = screen.replace(Regex("\n{2,}"), "\n").trim()
+        if (clean.length <= 2500) return clean
+        return clean.take(1900) + "\n……（中间省略 " + (clean.length - 2400) + " 字）……\n" + clean.takeLast(500)
     }
 
     /** 查这类事记住的习惯，例如「空调」→「美的美居」。 */

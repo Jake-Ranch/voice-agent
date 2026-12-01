@@ -77,6 +77,32 @@ object MemoryStore {
         writeFile(fileOf(ctx), emptyList())
     }
 
+    /**
+     * 只挑跟当前指令相关的几条记忆（像成熟 agent 的检索式记忆，而不是全量注入）。
+     * 做法很轻：字符二元组重合度打分，习惯条目永远带上。
+     */
+    fun relevant(ctx: Context, query: String, limit: Int = 6): List<Entry> {
+        val all = all(ctx)
+        if (all.size <= limit) return all
+        val q = grams(query)
+        fun score(t: String): Int {
+            val g = grams(t)
+            return g.count { it in q }
+        }
+        val picked = all.sortedByDescending { score(it.text) }.take(limit).toMutableList()
+        all.filter { it.text.startsWith("[习惯]") }.forEach { h ->
+            if (picked.none { it.text == h.text }) picked.add(h)
+        }
+        return picked
+    }
+
+    private fun grams(s: String): Set<String> {
+        val t = s.lowercase().replace(Regex("[\\s，。,.!！?？]"), "")
+        val out = HashSet<String>()
+        for (i in 0 until t.length - 1) out.add(t.substring(i, i + 2))
+        return out
+    }
+
     /** 给提示词用的紧凑文本。 */
     fun promptBlock(ctx: Context): String =
         all(ctx).takeLast(20).joinToString("\n") { "- " + it.text }
