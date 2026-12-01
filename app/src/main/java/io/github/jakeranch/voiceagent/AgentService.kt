@@ -740,6 +740,23 @@ class AgentService : Service() {
             }
             return "时间轴打开了，你看屏幕上"
         }
+        // 手动记坑：主人发现点错了，可以直接说一声
+        if (cmd.contains("记一下这个坑") || cmd.contains("这里点错了") || cmd.contains("记住这个错")) {
+            val h = HandsService.instance
+            val pkgName = h?.currentPackage().orEmpty()
+            // 屏幕读不到也要记下来，至少记住是哪个应用
+            val screenText = h?.dumpText().orEmpty().ifBlank { "手动标记页面" }
+            MistakeStore.record(this, pkgName.ifBlank { "unknown" }, screenText, "主人手动标记", "主人说这里点错了")
+            return "记下了：这个页面（" + pkgName + "）小心点，下次我会避开刚才那种做法"
+        }
+        if (cmd.contains("踩过的坑") || cmd.contains("犯过什么错") || cmd.contains("错误记录")) {
+            val list = MistakeStore.all(this)
+            if (list.isEmpty()) return "还没有踩坑记录，暂时没犯过重复的错"
+            val top = list.sortedByDescending { it.count }.take(5).joinToString("；") {
+                it.action + " 在这里" + it.note + "，" + it.count + " 次"
+            }
+            return "一共记着 " + list.size + " 条。最常犯的是：" + top
+        }
         if (cmd.contains("时间轴") || cmd.contains("记了什么") || cmd.contains("我的笔记") || cmd.contains("看笔记")) {
             return showTimeline()
         }
@@ -886,6 +903,10 @@ class AgentService : Service() {
                 append("已完成步骤：${history.ifBlank { "无" }}\n")
                 val mem = MemoryStore.promptBlock(this@AgentService)
                 if (mem.isNotBlank()) append("主人的长期记忆（必须遵守）：\n").append(mem).append("\n")
+                val avoid = MistakeStore.hintFor(this@AgentService, pkg, screen)
+                if (avoid.isNotBlank()) {
+                    append("⚠️ 这个页面上这些做法以前失败过，别再重复：\n").append(avoid).append("\n")
+                }
                 append(hint)
                 append("当前屏幕文字（${screen.length} 字）：\n")
                 append(screen)
@@ -924,6 +945,23 @@ class AgentService : Service() {
                 history.append("步骤${step}：要记的内容是空的\n")
                 continue
             }
+            // 模型自己发现点错了：记下来 + 自动退回，下次不再这么点
+            if (action == "wrong") {
+                val why = obj.optString("text").ifBlank { "进错页面" }
+                MistakeStore.record(
+                    this,
+                    pkg,
+                    screen,
+                    lastAction.ifBlank { "上一步操作" },
+                    why,
+                )
+                runCatching { hands.back() }
+                LogBus.log("模型报告点错：" + why)
+                speak("记下了，下次不这么点")
+                history.append("步骤${step}：点错了（" + why + "），已按返回退回\n")
+                delay(1_200)
+                continue
+            }
             if (action == "done" || action == "answer") {
                 speak(obj.optString("text").ifBlank { "好了" })
                 return true
@@ -951,6 +989,7 @@ class AgentService : Service() {
             if (sameCount >= 3) {
                 if (rollbacks < MAX_ROLLBACKS) {
                     rollbacks++
+                    MistakeStore.record(this, pkg, screen, actKey, "重复同一个动作没有效果")
                     runCatching { hands.back() }
                     LogBus.log("同一个动作重复三次，按返回退回一步（第${rollbacks}次）")
                     history.append("步骤${step}：重复同一个动作无效，已按返回退回上一步，请换一种做法\n")
@@ -984,6 +1023,7 @@ class AgentService : Service() {
                         noEffectCount = 0
                         if (rollbacks < MAX_ROLLBACKS) {
                             rollbacks++
+                            MistakeStore.record(this, pkg, screen, actKey, "点了界面没有任何变化")
                             runCatching { hands.back() }
                             LogBus.log("操作没生效，按返回退回一步（第${rollbacks}次）")
                             speak("刚才那一下没点对，我退回去重试")
