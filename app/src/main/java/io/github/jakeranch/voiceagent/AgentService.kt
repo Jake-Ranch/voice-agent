@@ -266,6 +266,27 @@ class AgentService : Service() {
         StateBus.pendingSend = false
         if (cmd.isBlank()) return
         ChatBus.user(raw)
+        // 上一轮问过"上午还是下午"，这一轮先看是不是在回答
+        pendingAmbiguous?.let { (orig, h) ->
+            val am = cmd.contains("上午") || cmd.contains("早上") || cmd.contains("早晨")
+            val pm = cmd.contains("下午") || cmd.contains("晚上") || cmd.contains("傍晚") || cmd.contains("夜里")
+            if (am || pm) {
+                pendingAmbiguous = null
+                val hh = if (pm && h < 12) h + 12 else h
+                val fixed = orig.replace(h.toString() + "点", hh.toString() + "点") +
+                    (if (pm) "，下午" else "，上午")
+                LogBus.log("时间澄清：" + h + "点 -> " + (if (pm) "下午" else "上午"))
+                handleCommand(fixed)
+                return
+            }
+        }
+        // 带钟点的操作（开空调/预约/定时）没说上午下午，就先问清楚
+        val ambiguous = ambiguousHour(cmd)
+        if (ambiguous != null) {
+            pendingAmbiguous = cmd to ambiguous
+            speak("是上午" + ambiguous + "点还是下午" + ambiguous + "点？")
+            return
+        }
         // 上一轮问过"要不要记住"，这一轮先看是不是在回答
         val memPending = pendingMemoryText
         if (memPending != null) {
@@ -579,6 +600,24 @@ class AgentService : Service() {
     /** 系统能力分流：命中就执行并返回提示语，没命中返回 null 交给后面的技能/大模型。 */
     private suspend fun systemSkill(cmd: String, wantSend: Boolean): String? {
         val ctx = this
+        // 空调：走美的美居（没登录就先引导登录，登录后交给大脑在美居里操作）
+        if (cmd.contains("空调")) {
+            val midea = "com.midea.ai.appliances"
+            val launch = packageManager.getLaunchIntentForPackage(midea)
+                ?: return "手机上没装美的美居"
+            runCatching {
+                startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            delay(2_500)
+            val screen = HandsService.instance?.dumpText().orEmpty()
+            val hasAc = screen.contains("空调") || screen.contains("℃") || screen.contains("温度") ||
+                screen.contains("制冷") || screen.contains("制热")
+            LogBus.log("美居界面：有空调=" + hasAc + " 字数=" + screen.length)
+            if (!hasAc) {
+                return "美居里没看到空调设备。先用手机登录美居、把空调添加上，之后我就能直接替你开关和调温。"
+            }
+            return null
+        }
         // 打电话
         Regex("(?:给|打给|拨打)([^\\s，。]{1,12}?)打电话|打电话给([^\\s，。]{1,12})").find(cmd)?.let { m ->
             val name = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim()
@@ -661,6 +700,44 @@ class AgentService : Service() {
         }
         if (cmd.contains("时间轴") || cmd.contains("记了什么") || cmd.contains("我的笔记") || cmd.contains("看笔记")) {
             return showTimeline()
+        }
+        // 看看这是什么：后置摄像头静默拍一张 + 视觉识别
+        if (cmd.contains("这是什么") || cmd.contains("这是什么东西") || cmd.contains("识别一下")) {
+            val file = CameraCapture.capture(this) ?: return "拍照失败：" + (CameraCapture.lastError ?: "未知原因")
+            val jpeg = runCatching { file.readBytes() }.getOrNull() ?: return "照片读不出来"
+            val vKey = prefs().getString("zhipu_key", "").orEmpty()
+            if (vKey.isBlank()) return "拍到了，但没配视觉模型密钥，认不出来"
+            val answer = withContext(Dispatchers.IO) {
+                runCatching {
+                    Vision.ask(vKey, jpeg, "用一句中文（不超过20字）说明照片里是什么，直接给结论，不要解释。")
+                }.getOrNull()
+            }
+            return answer?.trim()?.take(120)?.ifBlank { "我没看清" } ?: "我没看清，再说一次"
+        }
+        // 拍照记录：拍一张，存进时间轴
+        if (cmd.contains("拍照") || cmd.contains("拍一张") || cmd.contains("拍张")) {
+            val file = CameraCapture.capture(this) ?: return "拍照失败：" + (CameraCapture.lastError ?: "未知原因")
+            val jpeg = runCatching { file.readBytes() }.getOrNull() ?: return "照片读不出来"
+            val at = System.currentTimeMillis()
+            NotesStore.saveShot(this, at, jpeg)
+            var summary = "拍了一张照片"
+            val vKey = prefs().getString("zhipu_key", "").orEmpty()
+            if (vKey.isNotBlank()) {
+                val reply = withContext(Dispatchers.IO) {
+                    runCatching {
+                        Vision.ask(vKey, jpeg, "用一句中文（不超过30字）描述这张照片的内容，作为日记标题。只输出 JSON：{\"summary\":\"...\"}")
+                    }.getOrNull()
+                }
+                if (reply != null) {
+                    val body = reply.substringAfter('{', "")
+                    val json = if (body.isEmpty()) "" else "{" + body.substringBeforeLast('}') + "}"
+                    runCatching { JSONObject(json) }.getOrNull()?.optString("summary")
+                        ?.takeIf { it.isNotBlank() }?.let { summary = it }
+                }
+            }
+            NotesStore.add(this, summary, emptyList(), "notes/shots/$at.jpg")
+            LogBus.log("拍照记录：" + summary)
+            return "拍好了，已经记进时间轴：" + summary
         }
         // 短信
         Regex("给([^\\s，。]{1,12}?)发短信说(.+)").find(cmd)?.let { m ->
@@ -999,6 +1076,10 @@ class AgentService : Service() {
     @Volatile
     private var skipWakeOnce = false
 
+    /** 等待澄清"上午还是下午"的原指令。 */
+    @Volatile
+    private var pendingAmbiguous: Pair<String, Int>? = null
+
     /** 是不是在喊唤醒词：严格词表 + 近似兜底（"小溪/小西/小希"这类误听也要认）。 */
     private fun isWakeWord(text: String): Boolean {
         val t = text.replace(" ", "").trim('。', '！', '，', ',', '.', '?')
@@ -1296,6 +1377,18 @@ class AgentService : Service() {
         val fmt = java.text.SimpleDateFormat("M月d日 HH:mm", java.util.Locale.CHINA)
         val recent = all.takeLast(5).joinToString("；") { fmt.format(java.util.Date(it.at)) + " " + it.summary }
         return "你一共记了 " + all.size + " 条。最近的是：" + recent
+    }
+
+    /**
+     * 需要澄清上午/下午的钟点：
+     * 只对"开空调 / 预约 / 定时"这类定时动作生效，不会把"现在几点"也拦下来。
+     */
+    private fun ambiguousHour(cmd: String): Int? {
+        if (Regex("上午|早上|早晨|下午|晚上|傍晚|中午|凌晨|夜里|今晚|明早").containsMatchIn(cmd)) return null
+        if (!(cmd.contains("空调") || cmd.contains("预约") || cmd.contains("定时"))) return null
+        val m = Regex("(\\d{1,2})\\s*点").find(cmd) ?: return null
+        val h = m.groupValues[1].toIntOrNull() ?: return null
+        return if (h in 1..12) h else null
     }
 
     private fun prefs() = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)

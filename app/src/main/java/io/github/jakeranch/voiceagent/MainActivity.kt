@@ -99,6 +99,9 @@ class MainActivity : Activity() {
                 this, Manifest.permission.POST_NOTIFICATIONS,
             ) != PackageManager.PERMISSION_GRANTED
         ) need.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.CAMERA)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_CALENDAR) !=
             PackageManager.PERMISSION_GRANTED
         ) need.add(Manifest.permission.WRITE_CALENDAR)
