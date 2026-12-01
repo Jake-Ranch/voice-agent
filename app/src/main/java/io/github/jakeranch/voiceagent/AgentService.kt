@@ -187,6 +187,19 @@ class AgentService : Service() {
             LogBus.log("唤醒成功")
             wakeScreen()
             beep()
+            // 长期目标：跨唤醒提醒一次（半小时内不重复念）
+            val goals = GoalStore.active(this)
+            if (goals.isNotEmpty() && System.currentTimeMillis() - lastGoalReminderAt > 30 * 60 * 1000L) {
+                lastGoalReminderAt = System.currentTimeMillis()
+                val g = goals.first()
+                ChatBus.agent("🎯 目标提醒：" + g.text)
+                speak("提醒一下，你的目标「" + g.text.take(18) + "」还在进行中")
+                var waited = 0
+                while (speaker.isReady && speaker.speaking && waited < 80) {
+                    delay(150)
+                    waited++
+                }
+            }
             StateBus.set(StateBus.State.LISTENING)
             toast("我在听，请说指令")
             // 不先念"在的"：TTS 会和麦克风抢声音，用户也常在这句里就把话说完了。
@@ -748,6 +761,43 @@ class AgentService : Service() {
             }
             return "时间轴打开了，你看屏幕上"
         }
+        if (cmd.contains("目标")) {
+            when {
+                cmd.contains("完成") || cmd.contains("做完") -> {
+                    val list = GoalStore.active(this)
+                    if (list.isEmpty()) return "没有进行中的目标"
+                    GoalStore.setStatus(this, list.first().id, "done")
+                    return "好，「" + list.first().text.take(20) + "」标成完成了"
+                }
+                cmd.contains("我的") || cmd.contains("进展") || cmd.contains("有什么") ||
+                    cmd.contains("还有") || cmd.contains("看看") -> {
+                    val list = GoalStore.active(this)
+                    if (list.isEmpty()) return "现在没有进行中的目标"
+                    return "有 " + list.size + " 个进行中的目标：" + list.joinToString("；") { it.text }
+                }
+                else -> {
+                    val t = cmd.replace(
+                        Regex("^(帮我)?(新增|添加|设个|设一个|记住|记个|创建|我的目标是)?目标[:：]?") , "",
+                    ).trim()
+                    if (t.isBlank()) return "目标是什么内容？再说一遍"
+                    GoalStore.add(this, t)
+                    return "好，目标记下了：" + t + "。下次唤醒我会提醒你"
+                }
+            }
+        }
+        if (cmd.contains("有哪些技能") || cmd.contains("会哪些技能")) {
+            val names = SkillFiles.names(this)
+            if (names.isEmpty()) return "现在还没有技能文件"
+            return "现在有 " + names.size + " 个技能：" + names.joinToString("、")
+        }
+        if (cmd.contains("技能文件") || cmd.contains("加技能")) {
+            return "技能放在 " + java.io.File(filesDir, "skills").absolutePath + "，放一个 md 进去就能加新技能"
+        }
+        if (cmd.contains("最近的轨迹") || cmd.contains("回放轨迹")) {
+            val list = Trajectory.recent(this)
+            if (list.isEmpty()) return "还没有轨迹记录"
+            return "最近几轮：" + list.joinToString("；")
+        }
         if (cmd.contains("踩过的坑") || cmd.contains("犯过什么错") || cmd.contains("错误记录")) {
             val list = MistakeStore.all(this)
             if (list.isEmpty()) return "还没有踩坑记录，暂时没犯过重复的错"
@@ -855,6 +905,7 @@ class AgentService : Service() {
             return true
         }
         val history = StringBuilder()
+        val runId = Trajectory.start(this, cmd)
         var lastSig = ""
         var sameCount = 0
         var lastAction = ""
@@ -875,6 +926,7 @@ class AgentService : Service() {
                 speak("好，停下了")
                 return true
             }
+            val stepStart = System.currentTimeMillis()
             val screen = runCatching { hands.dumpText() }.getOrNull().orEmpty()
             val pkg = hands.currentPackage()
             val sig = screen.take(1200)
@@ -914,6 +966,8 @@ class AgentService : Service() {
                     append("⚠️ 这个页面上这些做法以前失败过，别再重复：\n").append(avoid).append("\n")
                 }
                 append(hint)
+                val fs = SkillFiles.match(this@AgentService, cmd)
+                if (fs != null) append("【技能指引：").append(fs.name).append("】\n").append(fs.body).append("\n")
                 append("当前屏幕文字（${screen.length} 字，已按预算裁剪）：\n")
                 append(budgetScreen(screen))
             }
@@ -997,6 +1051,11 @@ class AgentService : Service() {
                 val question = obj.optString("text").ifBlank { cmd }
                 val looked = lookAndAct(key, cmd, history.toString(), question, screen)
                 visionTried++
+                Trajectory.step(
+                    this, runId, step, pkg, screen, "look", question,
+                    if (looked) "看截图后执行了动作" else "看截图没给出动作",
+                    System.currentTimeMillis() - stepStart,
+                )
                 if (looked) { history.append("步骤${step}：看截图后执行了动作\n"); delay(1_500); continue }
                 history.append("步骤${step}：截图分析没给出可用动作\n")
                 if (visionTried >= 2) { speak("屏幕上我看不太清，需要你帮我看一下"); return true }
@@ -1004,7 +1063,11 @@ class AgentService : Service() {
             }
             lookStreak = 0
             // 同一动作重复三次直接放弃
-            val actKey = action + obj.optString("text") + obj.optDouble("x") + obj.optDouble("y")
+            fun numArg(k: String): String {
+                val v = obj.optDouble(k, -999.0)
+                return if (v.isNaN() || v == -999.0) "-" else String.format(java.util.Locale.US, "%.2f", v)
+            }
+            val actKey = action + "|" + obj.optString("text") + "|" + numArg("x") + "|" + numArg("y")
             if (actKey == lastAction) {
                 sameCount++
                 if (sameCount == 2) history.append("（注意：同一个动作已经重复两次，下一步必须换做法）\n")
@@ -1029,6 +1092,10 @@ class AgentService : Service() {
             }
 
             val human = performStep(obj)
+            Trajectory.step(
+                this, runId, step, pkg, screen, action, obj.toString(), human,
+                System.currentTimeMillis() - stepStart,
+            )
             LogBus.log("执行结果：${human}")
             if (human != null) history.append("步骤${step}：${human}\n")
             delay(if (action == "wait") 0 else 1_400)
@@ -1182,6 +1249,10 @@ class AgentService : Service() {
     @Volatile
     private var skipWakeOnce = false
 
+    /** 目标提醒的冷却时间，避免每次唤醒都念。 */
+    @Volatile
+    private var lastGoalReminderAt: Long = 0L
+
     /** 等待用户确认"习惯用哪个应用"的动作类别 + 原指令。 */
     @Volatile
     private var pendingHabitKind: String? = null
@@ -1280,6 +1351,7 @@ class AgentService : Service() {
 
     private fun speak(text: String) {
         if (text.isBlank()) return
+        LogBus.log("说：" + text.replace("\n", " ").take(90))
         lastReply = text
         ChatBus.agent(text)
         StateBus.set(StateBus.State.IDLE)
