@@ -64,6 +64,15 @@ class MainActivity : Activity() {
                 this, Manifest.permission.POST_NOTIFICATIONS,
             ) != PackageManager.PERMISSION_GRANTED
         ) need.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_CALENDAR) !=
+            PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.WRITE_CALENDAR)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALENDAR) !=
+            PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.READ_CALENDAR)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.READ_CONTACTS)
         if (need.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, need.toTypedArray(), REQ_PERMS)
         }
@@ -124,11 +133,10 @@ class MainActivity : Activity() {
         main.addView(top)
 
 
-        // ── 设置抽屉（左侧滑出；点外面空白收起）──
+        // ── 设置抽屉（左侧滑出，内容可滚动；点外面空白收起）──
         val panelWidth = (resources.displayMetrics.widthPixels * 0.8f).toInt()
         settingsPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad * 3, pad, pad)
             setBackgroundColor(Color.WHITE)
             layoutParams = android.widget.FrameLayout.LayoutParams(
                 panelWidth,
@@ -138,7 +146,20 @@ class MainActivity : Activity() {
             translationX = -panelWidth.toFloat()
             visibility = View.GONE
         }
-        settingsPanel.addView(TextView(this).apply {
+        val settingsContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad * 3, pad, pad)
+        }
+        settingsPanel.addView(
+            ScrollView(this).apply {
+                addView(settingsContent)
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                )
+            },
+        )
+        settingsContent.addView(TextView(this).apply {
             text = "DeepSeek API Key（只存本机）"
             textSize = 14f
             setTextColor(Color.DKGRAY)
@@ -163,19 +184,117 @@ class MainActivity : Activity() {
             text = "保存 key 并开启语音管家"
             setOnClickListener { saveAndStart() }
         })
-        settingsPanel.addView(Button(this).apply {
+        settingsContent.addView(Button(this).apply {
             text = "停止语音管家"
             setOnClickListener {
                 AgentService.stop(this@MainActivity)
                 refresh()
             }
         })
-        settingsPanel.addView(Button(this).apply {
+        settingsContent.addView(Button(this).apply {
             text = "开启无障碍操作权限"
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         })
+        settingsContent.addView(Button(this).apply {
+            text = "启用打字通道（一次性，解决高德输入）"
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+            }
+        })
+
+        // ── 视觉模型（看图决策）──
+        settingsContent.addView(TextView(this).apply {
+            text = "视觉模型 API Key（留空=用大脑的 key）"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+        })
+        visionKeyInput = EditText(this).apply {
+            hint = "留空默认用大脑 key"
+            setText(getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("vision_key", ""))
+            setTextColor(Color.BLACK)
+        }
+        settingsContent.addView(visionKeyInput)
+        settingsContent.addView(TextView(this).apply {
+            text = "视觉模型名（默认 deepseek-v4-flash-vision-exp）"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+        })
+        visionModelInput = EditText(this).apply {
+            setText(
+                getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString("vision_model", "deepseek-v4-flash-vision-exp"),
+            )
+            setTextColor(Color.BLACK)
+        }
+        settingsContent.addView(visionModelInput)
+        settingsContent.addView(TextView(this).apply {
+            text = "视觉接口地址（OpenAI 兼容）"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+        })
+        visionEndpointInput = EditText(this).apply {
+            setText(
+                getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString("vision_endpoint", "https://api.deepseek.com/chat/completions"),
+            )
+            setTextColor(Color.BLACK)
+        }
+        settingsContent.addView(visionEndpointInput)
+
+        // ── 大脑模型（默认 DeepSeek，可换任何 OpenAI 兼容服务）──
+        settingsContent.addView(TextView(this).apply {
+            text = "大脑模型名（默认 deepseek-chat）"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+        })
+        brainModelInput = EditText(this).apply {
+            setText(
+                getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString("brain_model", "deepseek-chat"),
+            )
+            setTextColor(Color.BLACK)
+        }
+        settingsContent.addView(brainModelInput)
+        settingsContent.addView(TextView(this).apply {
+            text = "大脑接口地址（OpenAI 兼容）"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+        })
+        brainEndpointInput = EditText(this).apply {
+            setText(
+                getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString("brain_endpoint", "https://api.deepseek.com/chat/completions"),
+            )
+            setTextColor(Color.BLACK)
+        }
+        settingsContent.addView(brainEndpointInput)
+
+        // ── 记忆 ──
+        settingsContent.addView(Button(this).apply {
+            text = "清空管家记忆"
+            setOnClickListener {
+                MemoryStore.clear(this@MainActivity)
+                LogBus.log("记忆已清空")
+                refresh()
+            }
+        })
+
+        // ── 自定义唤醒词 ──
+        settingsContent.addView(TextView(this).apply {
+            text = "唤醒词（空格分隔多个，默认 小助手）"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+        })
+        wakeInput = EditText(this).apply {
+            setText(
+                getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString("wake_words", "小助手"),
+            )
+            setTextColor(Color.BLACK)
+        }
+        settingsContent.addView(wakeInput)
 
         // ── 说完判定静音时长（可调）──
         val silRow = LinearLayout(this).apply {
@@ -202,7 +321,7 @@ class MainActivity : Activity() {
             text = "＋"
             setOnClickListener { adjustSilence(0.5f) }
         })
-        settingsPanel.addView(silRow)
+        settingsContent.addView(silRow)
 
         // 遮罩必须先加：FrameLayout 后加的盖在上面，面板要盖在遮罩之上
         scrim = View(this).apply {
