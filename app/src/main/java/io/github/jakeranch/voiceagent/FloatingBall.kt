@@ -40,7 +40,8 @@ class FloatingBall(private val ctx: Context, private val onTap: () -> Unit) {
         val size = (46 * d).toInt()
         // 用 App 图标，不再写大字
         val view = ImageView(ctx).apply {
-            setImageResource(R.mipmap.ic_launcher)
+            // 只画图标里的图形，避免方底图标的直角露在圆形里
+            setImageResource(R.drawable.ic_launcher_fg)
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL

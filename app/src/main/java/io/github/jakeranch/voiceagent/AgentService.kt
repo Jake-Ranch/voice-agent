@@ -1333,7 +1333,7 @@ class AgentService : Service() {
             pulseAudioFocus()
         }
         // 设置里可以关掉（系统自带的无障碍快捷键也是同一个图标，嫌重复就关）
-        if (!prefs().getBoolean("floating_ball", true)) {
+        if (!prefs().getBoolean("floating_ball", false)) {
             ball?.hide()
             return
         }

@@ -31,6 +31,35 @@ class HandsService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         LogBus.log("无障碍服务已连接")
+        registerAccessibilityButton()
+    }
+
+    /**
+     * 系统侧边的无障碍按钮：按一下等于喊了一次唤醒词。
+     * （现代 API 是 AccessibilityButtonController 的回调，不是 Service 上重写方法）
+     */
+    private fun registerAccessibilityButton() {
+        runCatching {
+            val controller = getAccessibilityButtonController()
+            controller.registerAccessibilityButtonCallback(
+                object : android.accessibilityservice.AccessibilityButtonController
+                .AccessibilityButtonCallback() {
+                    override fun onClicked(c: android.accessibilityservice.AccessibilityButtonController) {
+                        LogBus.log("侧边无障碍按钮：按下")
+                        AgentService.requestTrigger()
+                        AgentService.start(this@HandsService)
+                    }
+
+                    override fun onAvailabilityChanged(
+                        c: android.accessibilityservice.AccessibilityButtonController,
+                        available: Boolean,
+                    ) {
+                        LogBus.log("侧边无障碍按钮可用性：" + available)
+                    }
+                },
+            )
+            LogBus.log("侧边无障碍按钮已接管")
+        }.onFailure { LogBus.log("侧边按钮注册失败：" + (it.message ?: it.javaClass.simpleName)) }
     }
 
     override fun onDestroy() {
