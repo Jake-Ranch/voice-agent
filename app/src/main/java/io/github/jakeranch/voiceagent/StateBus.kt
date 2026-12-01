@@ -33,6 +33,10 @@ object StateBus {
     @Volatile
     var undoSeq: Int = 0
 
+    /** 等着主人确认"要不要记住"的那句话（主界面会弹出 是/不用 按钮）。 */
+    @Volatile
+    var pendingMemory: String = ""
+
     fun requestUndo(text: String) {
         undoText = text
         undoSeq++

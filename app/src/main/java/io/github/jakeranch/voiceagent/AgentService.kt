@@ -266,6 +266,31 @@ class AgentService : Service() {
         StateBus.pendingSend = false
         if (cmd.isBlank()) return
         ChatBus.user(raw)
+        // 上一轮问过"要不要记住"，这一轮先看是不是在回答
+        val memPending = pendingMemoryText
+        if (memPending != null) {
+            val yes = cmd.contains("是") || cmd.contains("对") || cmd.contains("好") ||
+                cmd.contains("嗯") || cmd.contains("记") || cmd.contains("确认") ||
+                cmd.contains("可以") || cmd == "行"
+            val no = cmd.contains("不用") || cmd.contains("不记") || cmd.contains("不要") ||
+                cmd.contains("算了") || cmd == "否"
+            if (yes && !no) {
+                MemoryStore.remember(this, memPending)
+                pendingMemoryText = null
+                StateBus.pendingMemory = ""
+                speak("好，我记住了")
+                return
+            }
+            if (no) {
+                pendingMemoryText = null
+                StateBus.pendingMemory = ""
+                speak("那就不记了")
+                return
+            }
+            // 说的是别的事，这个问题先放下
+            pendingMemoryText = null
+            StateBus.pendingMemory = ""
+        }
         // 语音急停：主人不能碰屏幕，必须能喊停
         if (cmd == "停" || cmd == "停止" || cmd == "停下" || cmd == "别动" ||
             cmd == "暂停" || cmd.contains("别操作了") || cmd.contains("停下")
@@ -375,7 +400,7 @@ class AgentService : Service() {
      * “玫瑰/玫瑰表情”→ 🌹。
      */
     private fun normalize(raw: String): Pair<String, Boolean> {
-        var s = raw.trim().replace(Regex("[。！？!?.\\s]+$"), "")
+        var s = Brands.forText(raw).trim().replace(Regex("[。！？!?.\\s]+$"), "")
         // 把误录进来的唤醒词去掉
         s = s.replace(Regex("^(小悉小悉|小悉|小西|小溪|小希|小夕|小熙)[，,。.!！]?"), "").trim()
         var send = false
@@ -614,11 +639,19 @@ class AgentService : Service() {
                 else -> "调音量失败"
             }
         }
-        // 截屏
-        if (cmd.contains("截屏") || cmd.contains(" screenshot") || cmd.contains("截图")) {
+        // 截屏（只有"单纯截屏"才走这里；"截屏记录/截屏帮我记"要交给大脑做笔记）
+        val pureShot = Regex("^(帮我|给我)?(截屏|截图|截个屏|截一下屏)[吧。！!]?$").matches(cmd.trim())
+        if (pureShot) {
             val h = HandsService.await(3_000)
             val ok = h?.takeScreenshotNow() == true
             return if (ok) "已经截屏，可在相册看到。" else "截屏失败"
+        }
+        // 截屏笔记：截图 + 视觉总结 + 抓时间节点，进时间轴
+        if (Regex("(截屏|截图)?(记一下这个|把这个记下来|截屏记录|截图记录|记录这个|记个笔记)").containsMatchIn(cmd)) {
+            return recordScreenshotNote()
+        }
+        if (cmd.contains("时间轴") || cmd.contains("记了什么") || cmd.contains("我的笔记") || cmd.contains("看笔记")) {
+            return showTimeline()
         }
         // 短信
         Regex("给([^\\s，。]{1,12}?)发短信说(.+)").find(cmd)?.let { m ->
@@ -686,6 +719,8 @@ class AgentService : Service() {
         // 纠错：没生效的次数 / 已经退回上一步的次数
         var noEffectCount = 0
         var rollbacks = 0
+        // 连续"看截图"次数：视觉模型一直点不动时不能无限循环
+        var lookStreak = 0
         for (step in 1..MAX_STEPS) {
             if (abortFlag) {
                 abortFlag = false
@@ -739,12 +774,23 @@ class AgentService : Service() {
             val action = obj.optString("action")
             LogBus.log("第${step}步：${action} ${obj.toString().take(160)}")
 
+            if (action == "forget") {
+                val t = obj.optString("text").trim()
+                if (t.isNotBlank()) {
+                    MemoryStore.forget(this@AgentService, t)
+                    LogBus.log("忘掉：" + t)
+                    speak("好，那条我忘掉了")
+                    return true
+                }
+                history.append("步骤${step}：要忘掉的内容是空的\n")
+                continue
+            }
             if (action == "remember") {
                 val t = obj.optString("text").trim()
                 if (t.isNotBlank()) {
-                    MemoryStore.remember(this@AgentService, t)
-                    ChatBus.agent("已写入长期记忆")
-                    speak("好，我记住了：" + t.take(40))
+                    pendingMemoryText = t
+                    StateBus.pendingMemory = t
+                    speak("要我记住「" + t.take(20) + "」吗？说是，或者说不用")
                     return true
                 }
                 history.append("步骤${step}：要记的内容是空的\n")
@@ -755,6 +801,12 @@ class AgentService : Service() {
                 return true
             }
             if (action == "look") {
+                lookStreak++
+                if (lookStreak >= 4) {
+                    LogBus.log("连续 ${lookStreak} 次看截图都没有进展，停止")
+                    speak("我看了几次还是没看清，先停一下，你帮我看一眼屏幕")
+                    return true
+                }
                 val question = obj.optString("text").ifBlank { cmd }
                 val looked = lookAndAct(key, cmd, history.toString(), question, screen)
                 visionTried++
@@ -763,6 +815,7 @@ class AgentService : Service() {
                 if (visionTried >= 2) { speak("屏幕上我看不太清，需要你帮我看一下"); return true }
                 continue
             }
+            lookStreak = 0
             // 同一动作重复三次直接放弃
             val actKey = action + obj.optString("text") + obj.optDouble("x") + obj.optDouble("y")
             if (actKey == lastAction) sameCount++ else sameCount = 0
@@ -979,9 +1032,27 @@ class AgentService : Service() {
                     LogBus.log("打断：主人喊了唤醒词")
                     break
                 }
+                // 排掉"自己的朗读回声"：刚才 TTS 念的内容被麦克风又听回来了
+                val self = lastReply
+                if (self.isNotBlank() && isSelfEcho(heard, self)) {
+                    LogBus.log("忽略自己的朗读回声：" + heard.take(20))
+                    continue
+                }
             }
             LogBus.log("打断监听：关")
         }
+    }
+
+    /** 判断听到的是不是自己刚念的那句话（去掉标点后互相包含）。 */
+    private fun isSelfEcho(heard: String, spoken: String): Boolean {
+        fun norm(s: String) = s.replace(Regex("[\\s。，！？,.!?、：:；;]"), "")
+        val h = norm(heard)
+        val s = norm(spoken)
+        if (h.length < 4 || s.isBlank()) return false
+        if (s.contains(h)) return true
+        if (h.length >= 8 && h.contains(s.take(8))) return true
+        if (s.length >= 8 && h.length >= 6 && s.startsWith(h.take(6))) return true
+        return false
     }
 
     private fun stopBargeIn() {
@@ -1168,6 +1239,49 @@ class AgentService : Service() {
         sb.append("高德").append(if (installed("com.autonavi.minimap")) "有，" else "没有，")
         sb.append("WPS").append(if (installed("cn.wps.moffice_eng.xiaomi.lite")) "有。" else "没有。")
         return sb.toString()
+    }
+
+    /** 截屏 → 视觉总结 → 存进时间轴。返回要说的话。 */
+    private suspend fun recordScreenshotNote(): String {
+        val hands = HandsService.await(5_000) ?: return "无障碍还没开，我截不了屏"
+        val jpeg = withContext(Dispatchers.IO) { runCatching { hands.screenshotJpeg() }.getOrNull() }
+            ?: return "截图失败"
+        val at = System.currentTimeMillis()
+        NotesStore.saveShot(this, at, jpeg)
+        var summary = "屏幕截图"
+        var times = emptyList<String>()
+        val visionKey = prefs().getString("zhipu_key", "").orEmpty()
+        if (visionKey.isNotBlank()) {
+            val askPrompt = "请用一句中文（不超过30字）总结这张截图里值得记录的内容；" +
+                "再列出截图里出现的时间/日期节点（例如 明天15:00、12月3日），没有就空数组。" +
+                "只输出 JSON：{\"summary\":\"...\",\"times\":[\"...\"]}"
+            val reply = withContext(Dispatchers.IO) { runCatching { Vision.ask(visionKey, jpeg, askPrompt) }.getOrNull() }
+            if (reply != null) {
+                val body = reply.substringAfter('{', "")
+                val json = if (body.isEmpty()) "" else "{" + body.substringBeforeLast('}') + "}"
+                val obj = runCatching { JSONObject(json) }.getOrNull()
+                if (obj != null) {
+                    summary = obj.optString("summary").ifBlank { summary }
+                    val arr = obj.optJSONArray("times")
+                    times = (0 until (arr?.length() ?: 0)).mapNotNull { i ->
+                        arr?.optString(i)?.trim()?.takeIf { it.isNotBlank() }
+                    }
+                }
+            }
+        }
+        NotesStore.add(this, summary, times, "notes/shots/$at.jpg")
+        val timePart = if (times.isNotEmpty()) "，时间节点：" + times.joinToString("、") else ""
+        LogBus.log("笔记：" + summary + " | " + times.joinToString(","))
+        return "记下了：" + summary + timePart
+    }
+
+    /** 念最近的时间轴。 */
+    private fun showTimeline(): String {
+        val all = NotesStore.all(this)
+        if (all.isEmpty()) return "还没有记过东西，说「截屏记录」就会记一条"
+        val fmt = java.text.SimpleDateFormat("M月d日 HH:mm", java.util.Locale.CHINA)
+        val recent = all.takeLast(5).joinToString("；") { fmt.format(java.util.Date(it.at)) + " " + it.summary }
+        return "你一共记了 " + all.size + " 条。最近的是：" + recent
     }
 
     private fun prefs() = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
@@ -1444,6 +1558,28 @@ class AgentService : Service() {
 
         val WAKE_WORDS = listOf("小悉小悉", "小心小溪", "小西小西", "小希小希", "小溪小溪", "小悉")
 
+        /** 等着确认的那条记忆（语音说"是"或点屏幕都可以）。 */
+        @Volatile
+        var pendingMemoryText: String? = null
+
+        /** 屏幕上点「是」：确认记住。 */
+        fun confirmMemory(ctx: Context) {
+            val t = pendingMemoryText ?: StateBus.pendingMemory
+            if (t.isBlank()) return
+            MemoryStore.remember(ctx, t)
+            pendingMemoryText = null
+            StateBus.pendingMemory = ""
+            ChatBus.agent("已记住：" + t)
+            LogBus.log("屏幕确认记住：" + t)
+        }
+
+        /** 屏幕上点「不用」。 */
+        fun dismissMemory() {
+            pendingMemoryText = null
+            StateBus.pendingMemory = ""
+            LogBus.log("屏幕取消记忆")
+        }
+
         /** 耳机键 / 悬浮球 / 广播触发：跳过唤醒词，直接听指令。 */
         @Volatile
         var triggerPending: Boolean = false
@@ -1470,7 +1606,7 @@ class AgentService : Service() {
 
         fun submitText(text: String) {
             if (text.isBlank()) return
-            ChatBus.user(text)
+            // 气泡由 handleCommand 统一加，这里再加会显示两遍
             textQueue.add(text)
         }
 

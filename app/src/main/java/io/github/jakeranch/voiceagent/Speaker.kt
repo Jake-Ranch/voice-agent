@@ -276,6 +276,8 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
     /** 朗读一句话：优先本地女声，失败退回系统。 */
     fun speak(text: String) {
         if (text.isBlank()) return
+        // 品牌名先按正确读音改写（「美的」念 měi dì，不是 měi de）
+        val text = Brands.forSpeech(text)
         val enabled = appContext.getSharedPreferences(MainActivity.PREFS, 0)
             .getBoolean("speaker_enabled", true)
         if (!enabled) return

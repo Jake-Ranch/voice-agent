@@ -637,7 +637,31 @@ class MainActivity : Activity() {
         }
     }
 
+    private var memoryDialogFor = ""
+    private var memoryDialog: AlertDialog? = null
+
     private fun refresh() {
+        // 管家问"要不要记住"时，屏幕上直接给 是 / 不用
+        val pendingMem = StateBus.pendingMemory
+        if (pendingMem.isNotBlank() && pendingMem != memoryDialogFor) {
+            memoryDialogFor = pendingMem
+            memoryDialog?.dismiss()
+            memoryDialog = AlertDialog.Builder(this)
+                .setTitle("要记住这条吗？")
+                .setMessage(pendingMem)
+                .setPositiveButton("是") { _, _ ->
+                    AgentService.confirmMemory(this)
+                    Toast.makeText(this, "已记住", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("不用") { _, _ -> AgentService.dismissMemory() }
+                .show()
+                .also { memoryDialog = it }
+        } else if (pendingMem.isBlank()) {
+            memoryDialogFor = ""
+            memoryDialog?.dismiss()
+            memoryDialog = null
+        }
+
         val gd = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(StateBus.color)
