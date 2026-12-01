@@ -10,3 +10,4 @@ app/build/
 app/src/main/assets/tts2/
 *.apk
 prefs_push.xml
+Secrets.kt
