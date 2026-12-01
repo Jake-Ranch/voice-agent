@@ -37,7 +37,7 @@ class FloatingBall(private val ctx: Context, private val onTap: () -> Unit) {
             return
         }
         val d = ctx.resources.displayMetrics.density
-        val size = (56 * d).toInt()
+        val size = (46 * d).toInt()
         // 用 App 图标，不再写大字
         val view = ImageView(ctx).apply {
             setImageResource(R.mipmap.ic_launcher)
@@ -45,8 +45,10 @@ class FloatingBall(private val ctx: Context, private val onTap: () -> Unit) {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.WHITE)
-                setStroke((1.5 * d).toInt(), 0x66FFFFFF.toInt())
+                // 砖红描边：和系统无障碍快捷键那种灰白图标区分开
+                setStroke((2 * d).toInt(), 0xFFB5462F.toInt())
             }
+            setPadding((3 * d).toInt(), (3 * d).toInt(), (3 * d).toInt(), (3 * d).toInt())
             clipToOutline = true
             outlineProvider = ViewOutlineProvider.BACKGROUND
             alpha = 0.94f
@@ -65,8 +67,9 @@ class FloatingBall(private val ctx: Context, private val onTap: () -> Unit) {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = ctx.resources.displayMetrics.widthPixels - size - (10 * d).toInt()
-            y = (260 * d).toInt()
+            // 贴右边缘、屏幕中部偏上，避免挡住标题栏
+            x = ctx.resources.displayMetrics.widthPixels - (size * 0.62f).toInt()
+            y = (ctx.resources.displayMetrics.heightPixels * 0.72f).toInt()
         }
 
         var downX = 0f

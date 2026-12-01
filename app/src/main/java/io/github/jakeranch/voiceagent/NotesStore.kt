@@ -43,6 +43,41 @@ object NotesStore {
         val note = Note(System.currentTimeMillis(), summary.ifBlank { "屏幕截图" }, times, shot)
         val list = all(ctx).toMutableList()
         list.add(note)
+        save(ctx, list)
+        return note
+    }
+
+    fun remove(ctx: Context, at: Long) {
+        save(ctx, all(ctx).filterNot { it.at == at })
+    }
+
+    fun clear(ctx: Context) {
+        runCatching { file(ctx).delete() }
+    }
+
+    /** 给时间轴页面用：[{at,summary,times,hasShot}] */
+    fun json(ctx: Context): String {
+        val arr = JSONArray()
+        all(ctx).forEach { n ->
+            arr.put(
+                JSONObject().put("at", n.at).put("summary", n.summary)
+                    .put("times", JSONArray(n.times)).put("hasShot", n.shot.isNotBlank()
+                        && File(ctx.filesDir, n.shot).exists()),
+            )
+        }
+        return arr.toString()
+    }
+
+    /** 截图转 data URL 给 WebView 直接显示。 */
+    fun dataUrl(ctx: Context, at: Long): String {
+        val note = all(ctx).firstOrNull { it.at == at } ?: return ""
+        val f = File(ctx.filesDir, note.shot)
+        if (!f.exists()) return ""
+        val b64 = android.util.Base64.encodeToString(f.readBytes(), android.util.Base64.NO_WRAP)
+        return "data:image/jpeg;base64," + b64
+    }
+
+    private fun save(ctx: Context, list: List<Note>) {
         runCatching {
             val arr = JSONArray()
             list.forEach { n ->
@@ -53,10 +88,5 @@ object NotesStore {
             }
             file(ctx).writeText(arr.toString())
         }
-        return note
-    }
-
-    fun clear(ctx: Context) {
-        runCatching { file(ctx).delete() }
     }
 }

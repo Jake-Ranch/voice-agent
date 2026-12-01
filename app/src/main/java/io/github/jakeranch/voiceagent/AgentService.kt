@@ -650,6 +650,15 @@ class AgentService : Service() {
         if (Regex("(截屏|截图)?(记一下这个|把这个记下来|截屏记录|截图记录|记录这个|记个笔记)").containsMatchIn(cmd)) {
             return recordScreenshotNote()
         }
+        if ((cmd.contains("打开") || cmd.contains("看看")) && cmd.contains("时间轴")) {
+            runCatching {
+                startActivity(
+                    Intent(this, TimelineActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+            return "时间轴打开了，你看屏幕上"
+        }
         if (cmd.contains("时间轴") || cmd.contains("记了什么") || cmd.contains("我的笔记") || cmd.contains("看笔记")) {
             return showTimeline()
         }
@@ -1191,6 +1200,11 @@ class AgentService : Service() {
         if (mediaSession == null) {
             setupMediaSession()
             pulseAudioFocus()
+        }
+        // 设置里可以关掉（系统自带的无障碍快捷键也是同一个图标，嫌重复就关）
+        if (!prefs().getBoolean("floating_ball", true)) {
+            ball?.hide()
+            return
         }
         val b = ball ?: FloatingBall(this) { onTrigger("悬浮球") }.also { ball = it }
         if (!b.isShowing()) b.show()

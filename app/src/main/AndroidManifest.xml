@@ -54,6 +54,11 @@
             android:turnScreenOn="true" />
 
         <activity
+            android:name=".TimelineActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
+        <activity
             android:name=".WakeActivity"
             android:exported="true"
             android:excludeFromRecents="true"

@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>时间轴</title>
+<style>
+:root{
+  --paper:#FBF8F3; --paper2:#F4EDE3; --ink:#241F1B; --sub:#6C6156; --line:#E4D8C8;
+  --accent:#B5462F; --accent2:#8F3A28; --soft:#F7E8DE; --ok:#3F7A5E; --warn:#B98A2E;
+  --card:#FFFFFF; --shadow:0 6px 24px rgba(60,42,28,.10);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;background:var(--paper);color:var(--ink);
+  font-family:"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;font-size:15px;line-height:1.55}
+.wrap{max-width:560px;margin:0 auto;padding:0 16px 40px}
+header{position:sticky;top:0;z-index:20;background:rgba(251,248,243,.96);backdrop-filter:blur(10px);
+  border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:baseline;gap:8px;padding:14px 16px 6px}
+.logo{font-size:22px;font-weight:800;letter-spacing:.04em}
+.logo em{font-style:normal;color:var(--accent)}
+.today{font-size:12px;color:var(--sub);margin-left:auto}
+.summary{display:flex;gap:8px;padding:0 16px 12px}
+.sum{flex:1;background:#fff;border:1px solid var(--line);border-radius:14px;padding:9px 10px;text-align:center}
+.sum b{display:block;font-size:19px;line-height:1.2}
+.sum span{font-size:11px;color:var(--sub)}
+.sum.hot b{color:var(--accent)}
+.chips{display:flex;gap:6px;padding:0 16px 12px;overflow-x:auto;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{border:1px solid var(--line);background:#fff;border-radius:9px;padding:7px 11px;font-size:12.5px;
+  font-family:inherit;color:var(--ink);cursor:pointer;font-weight:600;white-space:nowrap}
+.chip.on{background:var(--soft);border-color:#E0BBA6;color:var(--accent2)}
+/* 轴 */
+.axis-wrap{background:#fff;border:1px solid var(--line);border-radius:16px;margin:10px 0 12px;overflow:hidden}
+.axis-head{display:flex;align-items:baseline;gap:8px;padding:10px 12px 0}
+.axis-head span{font-size:11px;letter-spacing:.14em;color:var(--accent);font-weight:800}
+.axis-head small{font-size:10.5px;color:var(--sub);margin-left:auto}
+.axis-scroll{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch}
+.axis-scroll::-webkit-scrollbar{height:0}
+.axis-track{position:relative;height:150px;min-width:100%;padding:0 24px}
+.axis-line{position:absolute;left:16px;right:16px;top:74px;height:2px;background:linear-gradient(90deg,var(--line),var(--accent),var(--line))}
+.node{position:absolute;top:30px;width:86px;margin-left:-43px;text-align:center;cursor:pointer}
+.node .dot{width:13px;height:13px;border-radius:50%;background:#fff;border:2.5px solid var(--accent);margin:5px auto 0;
+  transition:.15s;box-shadow:0 0 0 3px rgba(181,70,47,.10)}
+.node.on .dot{transform:scale(1.35);background:var(--accent)}
+.node .t{font-size:10px;color:var(--sub);font-weight:700}
+.node .s{font-size:10px;color:var(--ink);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 列表 */
+.day{display:flex;align-items:baseline;gap:8px;margin:16px 0 7px;font-size:12.5px;color:var(--sub)}
+.day b{font-size:13.5px;color:var(--ink)}
+.day .cnt{margin-left:auto;font-size:11px}
+.ev{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:11px 12px;margin-bottom:8px;
+  display:flex;gap:11px;cursor:pointer;box-shadow:0 1px 0 rgba(60,42,28,.03);transition:.15s}
+.ev:active{background:#FDFBF7;transform:scale(.995)}
+.ev .tm{flex:0 0 48px;font-size:12.5px;font-weight:800;color:var(--accent);padding-top:1px}
+.ev .tm small{display:block;font-size:10px;color:var(--sub);font-weight:600}
+.ev .bd{flex:1;min-width:0}
+.ev .tt{font-size:15px;font-weight:700;line-height:1.35;word-break:break-word}
+.ev .meta{font-size:11.5px;color:var(--sub);margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.ev .tag{font-size:10px;padding:1px 6px;border-radius:5px;background:var(--paper2);color:var(--sub);font-weight:700}
+.ev .tag.time{background:var(--soft);color:var(--accent2)}
+.empty{text-align:center;color:var(--sub);font-size:13px;padding:44px 10px;line-height:1.9}
+.empty b{display:block;font-size:16px;color:var(--ink);margin-bottom:6px}
+/* 弹层 */
+.mask{position:fixed;inset:0;background:rgba(36,31,27,.42);z-index:40;opacity:0;transition:.2s;pointer-events:none}
+.mask.on{opacity:1;pointer-events:auto}
+.sheet{position:fixed;left:0;right:0;bottom:0;z-index:50;background:var(--paper);border-radius:20px 20px 0 0;
+  max-height:88vh;overflow:auto;padding:16px 16px 26px;transform:translateY(102%);
+  transition:transform .26s cubic-bezier(.2,.8,.2,1);box-shadow:0 -10px 40px rgba(60,42,28,.18)}
+.sheet.on{transform:translateY(0)}
+.grab{width:38px;height:4px;border-radius:2px;background:#D8CCBC;margin:0 auto 12px}
+.sheet h3{font-size:17px;margin:0 0 4px;font-weight:800}
+.src{font-size:11.5px;color:var(--sub);margin-bottom:10px}
+.shot{width:100%;border-radius:12px;border:1px solid var(--line);margin:8px 0 12px;display:block;background:var(--paper2)}
+.times{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 12px}
+.tchip{background:var(--soft);color:var(--accent2);border-radius:999px;padding:5px 11px;font-size:12px;font-weight:700}
+.acts{display:flex;gap:9px;margin-top:8px}
+.btn{appearance:none;border:1px solid var(--line);border-radius:12px;background:#fff;color:var(--ink);
+  font-family:inherit;font-size:15px;font-weight:700;padding:12px 14px;flex:1;cursor:pointer}
+.btn:active{transform:scale(.985)}
+.btn.primary{background:var(--accent);color:#fff;border-color:transparent}
+.btn.warn{flex:0 0 96px;color:var(--accent2)}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="logo">时间<em>轴</em></div><div class="today" id="today"></div></div>
+  <div class="summary">
+    <div class="sum"><b id="nAll">0</b><span>总记录</span></div>
+    <div class="sum hot"><b id="nToday">0</b><span>今天</span></div>
+    <div class="sum"><b id="nTime">0</b><span>带时间</span></div>
+  </div>
+  <div class="chips" id="chips">
+    <button class="chip on" data-f="all">全部</button>
+    <button class="chip" data-f="today">今天</button>
+    <button class="chip" data-f="week">本周</button>
+    <button class="chip" data-f="time">有时间节点</button>
+  </div>
+</header>
+<div class="wrap">
+  <div id="axisBox"></div>
+  <div id="list"></div>
+</div>
+<div class="mask" id="mask"></div>
+<div class="sheet" id="sheet">
+  <div class="grab"></div>
+  <h3 id="shTitle">—</h3>
+  <div class="src" id="shSrc"></div>
+  <img class="shot" id="shShot" alt="">
+  <div class="times" id="shTimes"></div>
+  <div class="acts">
+    <button class="btn warn" onclick="delNote()">删除</button>
+    <button class="btn primary" onclick="closeSheet()">关闭</button>
+  </div>
+</div>
+<script>
+let NOTES = [];
+let FILTER = 'all';
+let CUR = null;
+
+function fmtDay(ts){const d=new Date(ts);const t=new Date();const y=new Date(t.getTime()-864e5);
+  const same=(a,b)=>a.getFullYear()===b.getFullYear()&&a.getMonth()===b.getMonth()&&a.getDate()===b.getDate();
+  if(same(d,t))return '今天';if(same(d,y))return '昨天';
+  return (d.getMonth()+1)+'月'+d.getDate()+'日';}
+function fmtTime(ts){const d=new Date(ts);return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}
+function isToday(ts){const d=new Date(ts),t=new Date();return d.toDateString()===t.toDateString();}
+function isWeek(ts){return Date.now()-ts < 7*864e5;}
+
+function filtered(){
+  if(FILTER==='today')return NOTES.filter(n=>isToday(n.at));
+  if(FILTER==='week')return NOTES.filter(n=>isWeek(n.at));
+  if(FILTER==='time')return NOTES.filter(n=>n.times&&n.times.length);
+  return NOTES;
+}
+function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+
+function renderTimeline(json){
+  NOTES = JSON.parse(json||'[]');
+  NOTES.sort((a,b)=>a.at-b.at);
+  document.getElementById('today').textContent = new Date().getMonth()+1+'月'+new Date().getDate()+'日';
+  document.getElementById('nAll').textContent = NOTES.length;
+  document.getElementById('nToday').textContent = NOTES.filter(n=>isToday(n.at)).length;
+  document.getElementById('nTime').textContent = NOTES.filter(n=>n.times&&n.times.length).length;
+  drawAxis();
+  drawList();
+}
+
+function drawAxis(){
+  const box=document.getElementById('axisBox');
+  const list=filtered().slice(-14);
+  if(list.length<2){box.innerHTML='';return;}
+  const w=Math.max(list.length*92, 320);
+  let nodes='';
+  list.forEach((n,i)=>{
+    const x=30+i*(w-60)/(list.length-1);
+    nodes+='<div class="node" style="left:'+x+'px" onclick="jumpTo('+n.at+')">'
+      +'<div class="t">'+fmtTime(n.at)+'</div>'
+      +'<div class="s">'+esc((n.summary||'').slice(0,7))+'</div>'
+      +'<div class="dot"></div></div>';
+  });
+  box.innerHTML='<div class="axis-wrap"><div class="axis-head"><span>最近时间轴</span>'
+    +'<small>'+list.length+' 条 · 点节点跳到记录</small></div>'
+    +'<div class="axis-scroll"><div class="axis-track" style="width:'+w+'px">'
+    +'<div class="axis-line"></div>'+nodes+'</div></div></div>';
+}
+
+function drawList(){
+  const box=document.getElementById('list');
+  const list=filtered();
+  if(!list.length){
+    box.innerHTML='<div class="empty"><b>还没有记录</b>对手机说「截屏记录」<br>就会在这里留下一条时间轴</div>';
+    return;
+  }
+  let html='',lastDay='';
+  list.forEach(n=>{
+    const day=fmtDay(n.at);
+    if(day!==lastDay){
+      lastDay=day;
+      const cnt=list.filter(x=>fmtDay(x.at)===day).length;
+      html+='<div class="day"><b>'+day+'</b><span class="cnt">'+cnt+' 条</span></div>';
+    }
+    const tags=(n.times||[]).map(t=>'<span class="tag time">'+esc(t)+'</span>').join('');
+    html+='<div class="ev" id="ev'+n.at+'" onclick="openSheet('+n.at+')">'
+      +'<div class="tm">'+fmtTime(n.at)+'<small>'+(n.hasShot?'截图':'记录')+'</small></div>'
+      +'<div class="bd"><div class="tt">'+esc(n.summary)+'</div>'
+      +'<div class="meta">'+(tags||'<span class="tag">无时间节点</span>')+'</div></div></div>';
+  });
+  box.innerHTML=html;
+}
+
+function jumpTo(at){
+  const el=document.getElementById('ev'+at);
+  if(el){el.scrollIntoView({behavior:'smooth',block:'center'});
+    el.style.outline='2px solid var(--accent)';
+    setTimeout(()=>el.style.outline='',900);}
+}
+
+function openSheet(at){
+  CUR=NOTES.find(n=>n.at===at); if(!CUR)return;
+  document.getElementById('shTitle').textContent=CUR.summary||'记录';
+  document.getElementById('shSrc').textContent=fmtDay(at)+' '+fmtTime(at);
+  const t=document.getElementById('shTimes');
+  t.innerHTML=(CUR.times&&CUR.times.length)?CUR.times.map(x=>'<span class="tchip">'+esc(x)+'</span>').join(''):'';
+  const img=document.getElementById('shShot');
+  if(CUR.hasShot && window.Bridge){
+    img.src=window.Bridge.imageFor(at);
+    img.style.display='block';
+  }else{img.style.display='none';}
+  document.getElementById('mask').classList.add('on');
+  document.getElementById('sheet').classList.add('on');
+}
+function closeSheet(){
+  document.getElementById('mask').classList.remove('on');
+  document.getElementById('sheet').classList.remove('on');
+}
+function delNote(){
+  if(!CUR)return;
+  if(window.Bridge){window.Bridge.delete(CUR.at);}
+  closeSheet();
+  if(window.Bridge){renderTimeline(window.Bridge.notes());}
+}
+document.getElementById('mask').onclick=closeSheet;
+document.getElementById('chips').onclick=e=>{
+  const b=e.target.closest('.chip'); if(!b)return;
+  [...document.querySelectorAll('.chip')].forEach(c=>c.classList.remove('on'));
+  b.classList.add('on'); FILTER=b.dataset.f; drawAxis(); drawList();
+};
+// 原生就绪后拉一次数据
+document.addEventListener('DOMContentLoaded',()=>{
+  if(window.Bridge){renderTimeline(window.Bridge.notes());}
+});
+</script>
+</body>
+</html>

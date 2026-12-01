@@ -335,6 +335,21 @@ class MainActivity : Activity() {
                 " · " + MemoryStore.all(this@MainActivity).size + " 条"
         }
         settingsContent.addView(memInfo)
+        val ballOn = getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("floating_ball", true)
+        settingsContent.addView(Button(this).apply {
+            text = if (ballOn) "悬浮球：开（点一下即可说话）" else "悬浮球：关"
+            setOnClickListener {
+                val cur = getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("floating_ball", true)
+                getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean("floating_ball", !cur).apply()
+                AgentService.start(this@MainActivity)
+                refresh()
+            }
+        })
+        settingsContent.addView(Button(this).apply {
+            text = "打开时间轴（截屏笔记）"
+            setOnClickListener { startActivity(Intent(this@MainActivity, TimelineActivity::class.java)) }
+        })
         settingsContent.addView(Button(this).apply {
             text = "导出记忆到文件"
             setOnClickListener {
