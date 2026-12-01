@@ -13,8 +13,11 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.ToneGenerator
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
+import android.view.KeyEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,6 +52,10 @@ class AgentService : Service() {
 
     private lateinit var speaker: Speaker
     private var loopJob: Job? = null
+    private var mediaSession: MediaSession? = null
+    private var ball: FloatingBall? = null
+
+    /** 悬浮球是否已经真的挂上去了（没权限时要能重试）。 */
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -60,6 +67,8 @@ class AgentService : Service() {
         }
         val typed = intent?.getStringExtra("text")
         if (!typed.isNullOrBlank()) submitText(typed)
+        // 调试/自测用：adb ... --es trigger 1 => 等价于按了一下耳机键
+        if (intent?.hasExtra("trigger") == true) onTrigger("调试触发")
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIFICATION_ID, build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
@@ -75,11 +84,16 @@ class AgentService : Service() {
         }
         isRunning = true
         startLoop()
+        ensureAccessories()
         return START_STICKY
     }
 
     override fun onDestroy() {
         isRunning = false
+        runCatching { mediaSession?.release() }
+        mediaSession = null
+        runCatching { ball?.hide() }
+        ball = null
         scope.cancel()
         runCatching { speaker.shutdown() }
         super.onDestroy()
@@ -101,6 +115,13 @@ class AgentService : Service() {
         while (true) {
           try {
             updateNotification()
+            if (triggerPending) {
+                triggerPending = false
+                wakeScreen()
+                skipWakeOnce = true
+                LogBus.log("触发唤醒：跳过唤醒词，直接听指令")
+                continue
+            }
             if (abortFlag) {
                 abortFlag = false
                 StateBus.partialText = ""
@@ -959,6 +980,95 @@ class AgentService : Service() {
         }
     }
 
+    /** 耳机键 / 悬浮球按一下：不用喊唤醒词，直接进入"我在听"。 */
+    private fun onTrigger(source: String) {
+        LogBus.log("收到触发（" + source + "）")
+        triggerPending = true
+        // 正在跑任务就先收手，跟"打断"一样
+        runCatching { execJob?.cancel() }
+    }
+
+    /** 耳机键通道：MediaSession 能收到各个品牌耳机/蓝牙的播放键。 */
+    private fun setupMediaSession() {
+        runCatching {
+            val s = MediaSession(this, "XiAide")
+            s.setFlags(
+                MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                    MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS,
+            )
+            s.setCallback(object : MediaSession.Callback() {
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    val ev = mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+                    if (ev == null || ev.action == KeyEvent.ACTION_DOWN) onTrigger("耳机键")
+                    return true
+                }
+
+                override fun onPlay() {
+                    onTrigger("播放键")
+                }
+
+                override fun onPause() {
+                    onTrigger("暂停键")
+                }
+            }, null)
+            s.setPlaybackState(
+                PlaybackState.Builder()
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE,
+                    )
+                    .setState(PlaybackState.STATE_PLAYING, 0L, 1f)
+                    .build(),
+            )
+            val receiverPi = PendingIntent.getBroadcast(
+                this,
+                0,
+                Intent(this, MediaButtonReceiver::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            s.setMediaButtonReceiver(receiverPi)
+            s.isActive = true
+            mediaSession = s
+            LogBus.log("耳机键通道就绪（MediaSession）")
+        }.onFailure { LogBus.log("耳机键通道失败：" + (it.message ?: it.javaClass.simpleName)) }
+    }
+
+    /**
+     * 短促地拿一次音频焦点再还回去：
+     * 系统才会把我们记成"最近放媒体的应用"，媒体按键才有我们的份。
+     * 800ms 后归还，不会一直压着别人的音乐。
+     */
+    private fun pulseAudioFocus() {
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = android.media.AudioFocusRequest.Builder(
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                ).setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                ).setOnAudioFocusChangeListener { }.build()
+                am.requestAudioFocus(req)
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                    { runCatching { am.abandonAudioFocusRequest(req) } },
+                    800L,
+                )
+            }
+        }.onFailure { LogBus.log("音频焦点脉冲失败：" + (it.message ?: "")) }
+    }
+
+    /** 悬浮球：有权限就挂上，点一下等于喊了一次唤醒词。 */
+    private fun ensureAccessories() {
+        if (mediaSession == null) {
+            setupMediaSession()
+            pulseAudioFocus()
+        }
+        val b = ball ?: FloatingBall(this) { onTrigger("悬浮球") }.also { ball = it }
+        if (!b.isShowing()) b.show()
+    }
+
     private fun hasMicPermission(): Boolean =
         checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -1029,7 +1139,12 @@ class AgentService : Service() {
 
     private fun showListeningOverlay() {
         if (!android.provider.Settings.canDrawOverlays(this)) return
-        stopListeningOverlay()
+        // WindowManager 必须在主线程操作，否则会 "Can't create handler ... Looper.prepare()"
+        android.os.Handler(mainLooper).post { runCatching { showListeningOverlayNow() } }
+    }
+
+    private fun showListeningOverlayNow() {
+        stopListeningOverlayNow()
         val wm = getSystemService(android.view.WindowManager::class.java) ?: return
         val tv = android.widget.TextView(this).apply {
             text = "🎙 正在听…"
@@ -1057,6 +1172,10 @@ class AgentService : Service() {
     }
 
     private fun stopListeningOverlay() {
+        android.os.Handler(mainLooper).post { runCatching { stopListeningOverlayNow() } }
+    }
+
+    private fun stopListeningOverlayNow() {
         runCatching { overlayManager?.removeView(overlay) }
         overlay = null
         overlayManager = null
@@ -1116,6 +1235,7 @@ class AgentService : Service() {
             var lastDataAt = System.currentTimeMillis()
             while (System.currentTimeMillis() - startAt < maxIdleSeconds * 1000L) {
                 if (abortFlag) break
+                if (triggerPending) break
                 if (textQueue.isNotEmpty()) break
                 // 非阻塞读：以前用阻塞读，麦克风被别的应用抢走时会永远卡在这里，
                 // 表现就是"突然不理人了"。
@@ -1264,6 +1384,15 @@ class AgentService : Service() {
         private const val MAX_STEPS = 20
 
         val WAKE_WORDS = listOf("小悉小悉", "小心小溪", "小西小西", "小希小希", "小溪小溪", "小悉")
+
+        /** 耳机键 / 悬浮球 / 广播触发：跳过唤醒词，直接听指令。 */
+        @Volatile
+        var triggerPending: Boolean = false
+            private set
+
+        fun requestTrigger() {
+            triggerPending = true
+        }
 
         @Volatile
         var isRunning: Boolean = false
