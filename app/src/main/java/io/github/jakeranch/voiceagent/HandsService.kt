@@ -465,15 +465,15 @@ class HandsService : AccessibilityService() {
                 LogBus.log("无障碍注入失败：" + t.javaClass.simpleName)
             }
         }
-        // 退路：自己的输入法（小千输入法）直接往当前输入框提交
-        return QianIme.commit(text)
+        // 退路：自己的输入法（小悉输入法）直接往当前输入框提交
+        return XiIme.commit(text)
     }
 
     fun copyToClipboard(text: String) {
         runCatching {
             val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
                 as android.content.ClipboardManager
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("qian", text))
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("xiaoxi", text))
         }
     }
 
@@ -485,7 +485,7 @@ class HandsService : AccessibilityService() {
         return try {
             val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
                 as android.content.ClipboardManager
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("qian", text))
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("xiaoxi", text))
             // 有输入框节点就用它的真实位置，没有（微信）才用传入的坐标
             var px = fx
             var py = fy
@@ -534,7 +534,7 @@ class HandsService : AccessibilityService() {
                 LogBus.log("IME 发送失败：" + t.javaClass.simpleName)
             }
         }
-        return QianIme.sendAction()
+        return XiIme.sendAction()
     }
 
     /** 截当前屏幕，压缩成 JPEG（长边最大 maxWidth）。失败返回 null。 */

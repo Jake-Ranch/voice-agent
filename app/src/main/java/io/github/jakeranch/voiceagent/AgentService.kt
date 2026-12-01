@@ -29,7 +29,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
- * 常驻语音管家“小千”：
+ * 常驻语音管家“小悉”：
  * 唤醒词 → 本地识别 → 技能/DeepSeek 决策 → 无障碍执行 → 朗读结果。
  * 全程不需要点屏幕。
  */
@@ -96,7 +96,7 @@ class AgentService : Service() {
         // 远程日志：投递到电脑上的调试服务器
         LogShip.url = prefs().getString("logship_url", LogShip.DEFAULT_URL).orEmpty()
         LogShip.enabled = true
-        LogBus.log("小千已启动 · " + android.os.Build.MODEL + " / Android " + android.os.Build.VERSION.RELEASE)
+        LogBus.log("小悉已启动 · " + android.os.Build.MODEL + " / Android " + android.os.Build.VERSION.RELEASE)
         LogBus.log("本机IP " + localIp() + " → 日志投递 " + LogShip.url)
         while (true) {
           try {
@@ -181,7 +181,7 @@ class AgentService : Service() {
             StateBus.partialText = ""
             if (cmd.isNullOrBlank()) {
                 LogBus.log("这一轮没听到人说话")
-                ChatBus.agent("（没听清，再说一次「小千小千」）")
+                ChatBus.agent("（没听清，再说一次「小悉小悉」）")
                 speaker.speak("没听清")
                 StateBus.set(StateBus.State.IDLE)
                 continue
@@ -356,7 +356,7 @@ class AgentService : Service() {
     private fun normalize(raw: String): Pair<String, Boolean> {
         var s = raw.trim().replace(Regex("[。！？!?.\\s]+$"), "")
         // 把误录进来的唤醒词去掉
-        s = s.replace(Regex("^(小千小千|小千|小签|小谦|小芊)[，,。.!！]?"), "").trim()
+        s = s.replace(Regex("^(小悉小悉|小悉|小西|小溪|小希|小夕|小熙)[，,。.!！]?"), "").trim()
         var send = false
         val tail = Regex("(然后|最后|就)?(发送|发出去|发出去吧|发出|发吧)(吧|啊|呀)?$")
         if (tail.containsMatchIn(s)) {
@@ -401,7 +401,7 @@ class AgentService : Service() {
 
         if (!looksWeChat && !looksFile && !looksTaxi && !looksTransit) return false
         if (HandsService.await(8_000) == null) {
-            speak("无障碍服务还没开启，先在设置里打开“小千操作”")
+            speak("无障碍服务还没开启，先在设置里打开“小悉操作”")
             return true
         }
         if (key.isBlank()) return false
@@ -653,7 +653,7 @@ class AgentService : Service() {
         }
         StateBus.set(StateBus.State.WORKING)
         val hands = HandsService.await(8_000) ?: run {
-            speak("无障碍服务还没开启，先在设置里打开“小千操作”")
+            speak("无障碍服务还没开启，先在设置里打开“小悉操作”")
             return true
         }
         val history = StringBuilder()
@@ -860,7 +860,7 @@ class AgentService : Service() {
     @Volatile
     private var skipWakeOnce = false
 
-    /** 是不是在喊唤醒词：严格词表 + 近似兜底（"老千/小签/小芊"这类误听也要认）。 */
+    /** 是不是在喊唤醒词：严格词表 + 近似兜底（"小溪/小西/小希"这类误听也要认）。 */
     private fun isWakeWord(text: String): Boolean {
         val t = text.replace(" ", "").trim('。', '！', '，', ',', '.', '?')
         if (t.isEmpty()) return false
@@ -869,12 +869,11 @@ class AgentService : Service() {
         if (t.length <= 8 && t.contains("小") &&
             (t.contains("悉") || t.contains("西") || t.contains("希") || t.contains("溪") ||
                 t.contains("夕") || t.contains("熙") || t.contains("息") || t.contains("喜"))) return true
-        if (t.length <= 6 && t.contains("小") && (t.contains("签") || t.contains("芊") || t.contains("谦"))) return true
         return false
     }
 
     /**
-     * 执行期间的"打断监听"：只认唤醒词「小千小千」。
+     * 执行期间的"打断监听"：只认唤醒词「小悉小悉」。
      * 听到就把 abortFlag 立起来、掐掉正在念的话，让主循环在下一步停下来。
      */
     private fun startBargeIn() {

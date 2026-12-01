@@ -54,7 +54,7 @@ object IntentSkills {
     }.getOrDefault(false)
 
     /** 设闹钟。hour 24 小时制。 */
-    fun setAlarm(ctx: Context, hour: Int, minute: Int, label: String = "小千提醒"): Boolean {
+    fun setAlarm(ctx: Context, hour: Int, minute: Int, label: String = "小悉提醒"): Boolean {
         val i = Intent(AlarmClock.ACTION_SET_ALARM).apply {
             putExtra(AlarmClock.EXTRA_HOUR, hour)
             putExtra(AlarmClock.EXTRA_MINUTES, minute)
@@ -66,7 +66,7 @@ object IntentSkills {
     }
 
     /** 计时器，秒。 */
-    fun setTimer(ctx: Context, seconds: Int, label: String = "小千计时"): Boolean {
+    fun setTimer(ctx: Context, seconds: Int, label: String = "小悉计时"): Boolean {
         val i = Intent(AlarmClock.ACTION_SET_TIMER).apply {
             putExtra(AlarmClock.EXTRA_LENGTH, seconds)
             putExtra(AlarmClock.EXTRA_MESSAGE, label)

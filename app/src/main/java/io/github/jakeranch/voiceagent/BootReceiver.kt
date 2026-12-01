@@ -4,7 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-/** 开机 / 升级后自动把“小千”拉起来，用户不用碰手机。 */
+/** 开机 / 升级后自动把“小悉”拉起来，用户不用碰手机。 */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return

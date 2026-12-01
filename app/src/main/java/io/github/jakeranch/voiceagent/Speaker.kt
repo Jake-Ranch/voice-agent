@@ -134,7 +134,7 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
         .getInt("tts_sid", 4).coerceAtLeast(0)
 
     /** 调试用：把一句话合成到 files/vtest_<sid>.wav，便于在电脑上分析音色。 */
-    fun testVoice(id: Int, text: String = "大家好，我是小千。今天天气不错，有什么可以帮你的吗？") {
+    fun testVoice(id: Int, text: String = "大家好，我是小悉。今天天气不错，有什么可以帮你的吗？") {
         Thread({
             try {
                 val t = localTts ?: run { LogBus.log("试音失败：本地音色未就绪"); return@Thread }

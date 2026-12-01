@@ -79,7 +79,7 @@
         </service>
 
         <service
-            android:name=".QianIme"
+            android:name=".XiIme"
             android:exported="true"
             android:label="小悉输入法"
             android:permission="android.permission.BIND_INPUT_METHOD">
