@@ -683,6 +683,9 @@ class AgentService : Service() {
         var lastAction = ""
         var visionTried = 0
         var visionOnly = 0
+        // 纠错：没生效的次数 / 已经退回上一步的次数
+        var noEffectCount = 0
+        var rollbacks = 0
         for (step in 1..MAX_STEPS) {
             if (abortFlag) {
                 abortFlag = false
@@ -718,6 +721,8 @@ class AgentService : Service() {
                 if (wantSend) append("（主人说了“发送”，能发就发）\n")
                 append("当前应用：${pkg}\n")
                 append("已完成步骤：${history.ifBlank { "无" }}\n")
+                val mem = MemoryStore.promptBlock(this@AgentService)
+                if (mem.isNotBlank()) append("主人的长期记忆（必须遵守）：\n").append(mem).append("\n")
                 append(hint)
                 append("当前屏幕文字（${screen.length} 字）：\n")
                 append(screen)
@@ -734,6 +739,17 @@ class AgentService : Service() {
             val action = obj.optString("action")
             LogBus.log("第${step}步：${action} ${obj.toString().take(160)}")
 
+            if (action == "remember") {
+                val t = obj.optString("text").trim()
+                if (t.isNotBlank()) {
+                    MemoryStore.remember(this@AgentService, t)
+                    ChatBus.agent("已写入长期记忆")
+                    speak("好，我记住了：" + t.take(40))
+                    return true
+                }
+                history.append("步骤${step}：要记的内容是空的\n")
+                continue
+            }
             if (action == "done" || action == "answer") {
                 speak(obj.optString("text").ifBlank { "好了" })
                 return true
@@ -752,6 +768,16 @@ class AgentService : Service() {
             if (actKey == lastAction) sameCount++ else sameCount = 0
             lastAction = actKey
             if (sameCount >= 3) {
+                if (rollbacks < MAX_ROLLBACKS) {
+                    rollbacks++
+                    runCatching { hands.back() }
+                    LogBus.log("同一个动作重复三次，按返回退回一步（第${rollbacks}次）")
+                    history.append("步骤${step}：重复同一个动作无效，已按返回退回上一步，请换一种做法\n")
+                    lastAction = ""
+                    sameCount = 0
+                    delay(1_200)
+                    continue
+                }
                 val looked = lookAndAct(key, cmd, history.toString(), "刚才重复点击没用，看看现在该点哪里", screen)
                 if (looked) { delay(1_500); continue }
                 speak("这一步卡住了，先停一下")
@@ -762,6 +788,36 @@ class AgentService : Service() {
             LogBus.log("执行结果：${human}")
             if (human != null) history.append("步骤${step}：${human}\n")
             delay(if (action == "wait") 0 else 1_400)
+
+            // ── 纠错：点错了/没反应 → 按返回退回上一步，换一种做法 ──
+            val touchLike = action in setOf(
+                "tap_text", "tap_id", "tap_xy", "long_press", "type", "send", "enter",
+            )
+            if (touchLike) {
+                val after = runCatching { hands.dumpText() }.getOrNull().orEmpty()
+                val noEffect = after.take(1200) == sig || human?.contains("没有") == true
+                if (noEffect) {
+                    noEffectCount++
+                    if (noEffectCount == 1) history.append("步骤${step}：点了，但界面没有任何变化\n")
+                    if (noEffectCount >= 2) {
+                        noEffectCount = 0
+                        if (rollbacks < MAX_ROLLBACKS) {
+                            rollbacks++
+                            runCatching { hands.back() }
+                            LogBus.log("操作没生效，按返回退回一步（第${rollbacks}次）")
+                            speak("刚才那一下没点对，我退回去重试")
+                            history.append("步骤${step}：操作没生效，已按返回退回上一步，请换一种做法\n")
+                            lastAction = ""
+                            delay(1_200)
+                            continue
+                        }
+                        speak("我试了几次都不对，先停下来，你看一下屏幕")
+                        return true
+                    }
+                } else {
+                    noEffectCount = 0
+                }
+            }
         }
         speak("步骤有点多，先做到这里")
         return true
@@ -1382,6 +1438,9 @@ class AgentService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP = "io.github.jakeranch.voiceagent.STOP"
         private const val MAX_STEPS = 20
+
+        /** 最多自动退回几步（点错时按返回纠错）。 */
+        private const val MAX_ROLLBACKS = 3
 
         val WAKE_WORDS = listOf("小悉小悉", "小心小溪", "小西小西", "小希小希", "小溪小溪", "小悉")
 

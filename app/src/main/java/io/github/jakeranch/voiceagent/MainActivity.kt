@@ -2,6 +2,7 @@ package io.github.jakeranch.voiceagent
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -60,6 +61,25 @@ class MainActivity : Activity() {
     private var keyboardMode = false
     private var lastChatCount = -1
     private var lastHeardShown = ""
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            REQ_EXPORT -> {
+                val ok = MemoryStore.exportTo(this, uri)
+                LogBus.log(if (ok) "记忆已导出" else "记忆导出失败")
+                Toast.makeText(this, if (ok) "记忆已导出到文件" else "导出失败", Toast.LENGTH_SHORT).show()
+            }
+            REQ_IMPORT -> {
+                val ok = MemoryStore.importFrom(this, uri)
+                LogBus.log(if (ok) "记忆已导入" else "记忆导入失败")
+                Toast.makeText(this, if (ok) "记忆已导入" else "导入失败", Toast.LENGTH_SHORT).show()
+                refresh()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -302,12 +322,66 @@ class MainActivity : Activity() {
         }
         settingsContent.addView(brainEndpointInput)
 
-        // ── 记忆 ──
+        // ── 长期记忆（本地文件，可导出/导入）──
+        settingsContent.addView(TextView(this).apply {
+            text = "长期记忆（存本地文件；卸载重装后可从文件导入找回）"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+        })
+        val memInfo = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.GRAY)
+            text = "当前档案：" + MemoryStore.current(this@MainActivity) +
+                " · " + MemoryStore.all(this@MainActivity).size + " 条"
+        }
+        settingsContent.addView(memInfo)
         settingsContent.addView(Button(this).apply {
-            text = "清空管家记忆"
+            text = "导出记忆到文件"
+            setOnClickListener {
+                val i = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/json"
+                    putExtra(
+                        Intent.EXTRA_TITLE,
+                        "小悉记忆-" + MemoryStore.current(this@MainActivity) + ".json",
+                    )
+                }
+                runCatching { startActivityForResult(i, REQ_EXPORT) }
+            }
+        })
+        settingsContent.addView(Button(this).apply {
+            text = "从文件导入记忆（重新装回来用这个）"
+            setOnClickListener {
+                val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/json"
+                }
+                runCatching { startActivityForResult(i, REQ_IMPORT) }
+            }
+        })
+        settingsContent.addView(Button(this).apply {
+            text = "新建记忆档案（相当于另一份对话）"
+            setOnClickListener {
+                val input = EditText(this@MainActivity).apply { hint = "档案名，如：工作 / 家里" }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("新建记忆档案")
+                    .setView(input)
+                    .setPositiveButton("创建") { _, _ ->
+                        val n = MemoryStore.createProfile(this@MainActivity, input.text.toString())
+                        LogBus.log("新建记忆档案：" + n)
+                        memInfo.text = "当前档案：" + n + " · 0 条"
+                        Toast.makeText(this@MainActivity, "已切到档案：$n", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        })
+        settingsContent.addView(Button(this).apply {
+            text = "清空当前档案的记忆"
             setOnClickListener {
                 MemoryStore.clear(this@MainActivity)
-                LogBus.log("记忆已清空")
+                LogBus.log("当前档案记忆已清空")
+                memInfo.text = "当前档案：" + MemoryStore.current(this@MainActivity) + " · 0 条"
                 refresh()
             }
         })
@@ -685,5 +759,7 @@ class MainActivity : Activity() {
     companion object {
         const val PREFS = "voice_agent"
         private const val REQ_PERMS = 42
+        private const val REQ_EXPORT = 901
+        private const val REQ_IMPORT = 902
     }
 }
