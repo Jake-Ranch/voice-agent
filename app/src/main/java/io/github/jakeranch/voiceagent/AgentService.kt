@@ -727,6 +727,14 @@ class AgentService : Service() {
             val ok = h?.takeScreenshotNow() == true
             return if (ok) "已经截屏，可在相册看到。" else "截屏失败"
         }
+        // 手动记坑要排在"记一下这个"之前，否则会被笔记分支抢走
+        if (cmd.contains("记一下这个坑") || cmd.contains("这里点错了") || cmd.contains("记住这个错")) {
+            val h = HandsService.instance
+            val pkgName = h?.currentPackage().orEmpty()
+            val screenText = h?.dumpText().orEmpty().ifBlank { "手动标记页面" }
+            MistakeStore.record(this, pkgName.ifBlank { "unknown" }, screenText, "主人手动标记", "主人说这里点错了")
+            return "记下了：这个页面（" + pkgName + "）小心点，下次我会避开刚才那种做法"
+        }
         // 截屏笔记：截图 + 视觉总结 + 抓时间节点，进时间轴
         if (Regex("(截屏|截图)?(记一下这个|把这个记下来|截屏记录|截图记录|记录这个|记个笔记)").containsMatchIn(cmd)) {
             return recordScreenshotNote()
@@ -739,15 +747,6 @@ class AgentService : Service() {
                 )
             }
             return "时间轴打开了，你看屏幕上"
-        }
-        // 手动记坑：主人发现点错了，可以直接说一声
-        if (cmd.contains("记一下这个坑") || cmd.contains("这里点错了") || cmd.contains("记住这个错")) {
-            val h = HandsService.instance
-            val pkgName = h?.currentPackage().orEmpty()
-            // 屏幕读不到也要记下来，至少记住是哪个应用
-            val screenText = h?.dumpText().orEmpty().ifBlank { "手动标记页面" }
-            MistakeStore.record(this, pkgName.ifBlank { "unknown" }, screenText, "主人手动标记", "主人说这里点错了")
-            return "记下了：这个页面（" + pkgName + "）小心点，下次我会避开刚才那种做法"
         }
         if (cmd.contains("踩过的坑") || cmd.contains("犯过什么错") || cmd.contains("错误记录")) {
             val list = MistakeStore.all(this)
