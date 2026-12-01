@@ -8,6 +8,10 @@
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.2-7F52FF)
 ![arm64](https://img.shields.io/badge/ABI-arm64--v8a-lightgrey)
 
+<p align="center">
+  <img src="docs/feature-diagram.png" width="760" alt="小悉 · 功能示意图：中心 App 图标，内圈听/看/想/做/说，外圈遥控/记忆/系统">
+</p>
+
 一个极简的 Android 语音管家：常驻前台服务听唤醒词，听到之后录音 → **本地离线识别** → 把「指令 + 当前屏幕内容」交给大模型 → 大模型每轮只回一个 **JSON 动作** → 无障碍服务照着执行（点按 / 输入 / 滑动 / 返回 / 开应用）→ TTS 朗读结果，循环到任务完成。
 
 整个 App 只有十几个 Kotlin 文件，没有依赖任何 Agent 框架——**模型负责想，无障碍服务负责做**。
