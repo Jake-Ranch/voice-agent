@@ -37,6 +37,12 @@ class MainActivity : Activity() {
     private lateinit var stateText: TextView
     private lateinit var abortBtn: TextView
     private lateinit var speakerBtn: TextView
+    private lateinit var brainEndpointInput: android.widget.EditText
+    private lateinit var visionKeyInput: android.widget.EditText
+    private lateinit var brainModelInput: android.widget.EditText
+    private lateinit var visionEndpointInput: android.widget.EditText
+    private lateinit var visionModelInput: android.widget.EditText
+    private lateinit var wakeInput: android.widget.EditText
     private lateinit var chatContainer: LinearLayout
     private lateinit var liveText: TextView
     private lateinit var settingsPanel: LinearLayout
@@ -55,6 +61,13 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 测试期：首次启动把内置密钥写进设置，免去手工填写
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).let { p ->
+            if (p.getString("deepseek_key", "").isNullOrBlank()) {
+                p.edit().putString("deepseek_key", BuildConfig.DEEPSEEK_KEY)
+                    .putString("zhipu_key", BuildConfig.ZHIPU_KEY).apply()
+            }
+        }
 
         val need = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=

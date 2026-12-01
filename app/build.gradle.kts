@@ -1,7 +1,18 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// 本地密钥放在 local.properties（已 gitignore）：CI / 别人 clone 时不存在，取空串，照样能编译
+val localSecrets = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
+fun localSecret(name: String): String =
+    localSecrets.getProperty(name, "").replace("\\", "\\\\").replace("\"", "\\\"")
 
 android {
     namespace = "io.github.jakeranch.voiceagent"
@@ -17,7 +28,12 @@ android {
         ndk { abiFilters += listOf((project.findProperty("abi") as String?) ?: "arm64-v8a") }
         manifestPlaceholders["agentServiceExported"] =
             (project.findProperty("exportService") as String?) ?: "false"
+        // 测试期内置密钥：写在 local.properties 里，构建时注入 BuildConfig
+        buildConfigField("String", "DEEPSEEK_KEY", "\"${localSecret("deepseek.key")}\"")
+        buildConfigField("String", "ZHIPU_KEY", "\"${localSecret("zhipu.key")}\"")
     }
+
+    buildFeatures { buildConfig = true }
 
     buildTypes {
         release {
