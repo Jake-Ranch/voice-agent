@@ -266,6 +266,37 @@ class AgentService : Service() {
         StateBus.pendingSend = false
         if (cmd.isBlank()) return
         ChatBus.user(raw)
+        // 上一轮在问"习惯用哪个应用"
+        pendingHabitKind?.let { kind ->
+            val appName = listOf("美居", "美的", "米家", "小米").firstOrNull { cmd.contains(it) }
+            val yes = cmd.contains("是") || cmd.contains("对") || cmd.contains("嗯") ||
+                cmd.contains("可以") || cmd.contains("行") || cmd.contains("用")
+            val no = cmd.contains("不") || cmd.contains("没")
+            val resume = pendingHabitCmd
+            if (appName != null) {
+                saveHabit(kind, appName)
+                pendingHabitKind = null
+                pendingHabitCmd = null
+                speak("好，记住了：以后" + kind + "都用" + appName)
+                if (!resume.isNullOrBlank()) handleCommand(resume)
+                return
+            }
+            if (yes && !no) {
+                val app = pendingHabitApp ?: "美的美居"
+                saveHabit(kind, app)
+                pendingHabitKind = null
+                pendingHabitCmd = null
+                speak("好，记住了：以后" + kind + "都用" + app)
+                if (!resume.isNullOrBlank()) handleCommand(resume)
+                return
+            }
+            if (no) {
+                pendingHabitKind = null
+                pendingHabitCmd = null
+                speak("那你平时用哪个应用开空调？说个名字，我记下来")
+                return
+            }
+        }
         // 上一轮问过"上午还是下午"，这一轮先看是不是在回答
         pendingAmbiguous?.let { (orig, h) ->
             val am = cmd.contains("上午") || cmd.contains("早上") || cmd.contains("早晨")
@@ -600,21 +631,32 @@ class AgentService : Service() {
     /** 系统能力分流：命中就执行并返回提示语，没命中返回 null 交给后面的技能/大模型。 */
     private suspend fun systemSkill(cmd: String, wantSend: Boolean): String? {
         val ctx = this
-        // 空调：走美的美居（没登录就先引导登录，登录后交给大脑在美居里操作）
+        // 空调：先按主人习惯来；没记过习惯就先问一次，问完记住
         if (cmd.contains("空调")) {
-            val midea = "com.midea.ai.appliances"
-            val launch = packageManager.getLaunchIntentForPackage(midea)
-                ?: return "手机上没装美的美居"
+            val kind = "空调"
+            val habitApp = habitFor(kind)
+            if (habitApp == null) {
+                pendingHabitKind = kind
+                pendingHabitCmd = cmd
+                pendingHabitApp = "美的美居"
+                return "你平时是用美的美居开空调吗？说是，我就记住，以后都按这个来；不是的话告诉我是哪个应用"
+            }
+            val pkg = appPackageOf(habitApp)
+            if (pkg == null) {
+                return "你平时用「" + habitApp + "」开空调，但这个应用现在不在手机上。换一个应用也行，你说名字"
+            }
             runCatching {
-                startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                packageManager.getLaunchIntentForPackage(pkg)
+                    ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ?.let { startActivity(it) }
             }
             delay(2_500)
             val screen = HandsService.instance?.dumpText().orEmpty()
             val hasAc = screen.contains("空调") || screen.contains("℃") || screen.contains("温度") ||
                 screen.contains("制冷") || screen.contains("制热")
-            LogBus.log("美居界面：有空调=" + hasAc + " 字数=" + screen.length)
+            LogBus.log("空调界面（" + habitApp + "）：有空调=" + hasAc + " 字数=" + screen.length)
             if (!hasAc) {
-                return "美居里没看到空调设备。先用手机登录美居、把空调添加上，之后我就能直接替你开关和调温。"
+                return "在「" + habitApp + "」里没看到空调设备，先在 " + habitApp + " 里登录并添加空调，之后我就能直接开"
             }
             return null
         }
@@ -1076,6 +1118,14 @@ class AgentService : Service() {
     @Volatile
     private var skipWakeOnce = false
 
+    /** 等待用户确认"习惯用哪个应用"的动作类别 + 原指令。 */
+    @Volatile
+    private var pendingHabitKind: String? = null
+    @Volatile
+    private var pendingHabitCmd: String? = null
+    @Volatile
+    private var pendingHabitApp: String? = null
+
     /** 等待澄清"上午还是下午"的原指令。 */
     @Volatile
     private var pendingAmbiguous: Pair<String, Int>? = null
@@ -1391,6 +1441,29 @@ class AgentService : Service() {
         return if (h in 1..12) h else null
     }
 
+    /** 查这类事记住的习惯，例如「空调」→「美的美居」。 */
+    private fun habitFor(kind: String): String? =
+        MemoryStore.all(this)
+            .firstOrNull { it.text.startsWith(HABIT_PREFIX + kind) }
+            ?.text?.substringAfter("=")?.trim()
+            ?.takeIf { it.isNotBlank() }
+
+    /** 把习惯写进长期记忆。 */
+    private fun saveHabit(kind: String, app: String) {
+        MemoryStore.remember(this, HABIT_PREFIX + kind + " = " + app)
+        LogBus.log("记住习惯：" + kind + " -> " + app)
+    }
+
+    /** 用户说的应用名 → 包名（没装返回 null）。 */
+    private fun appPackageOf(name: String): String? {
+        val pkg = when {
+            name.contains("美居") || name.contains("美的") -> "com.midea.ai.appliances"
+            name.contains("米家") || name.contains("小米") -> "com.xiaomi.smarthome"
+            else -> return null
+        }
+        return if (packageManager.getLaunchIntentForPackage(pkg) != null) pkg else null
+    }
+
     private fun prefs() = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
 
     private fun apiKey(): String = prefs().getString("deepseek_key", "").orEmpty()
@@ -1659,6 +1732,9 @@ class AgentService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP = "io.github.jakeranch.voiceagent.STOP"
         private const val MAX_STEPS = 20
+
+        /** 长期记忆里"习惯"条目的前缀。 */
+        private const val HABIT_PREFIX = "[习惯] "
 
         /** 最多自动退回几步（点错时按返回纠错）。 */
         private const val MAX_ROLLBACKS = 3
