@@ -83,10 +83,16 @@ object LocalAsr {
         }.start()
     }
 
-    /** 转写一段 16 kHz 单声道 PCM16 WAV（含 44 字节头）。 */
+    private val lock = Any()
+
+    /** 转写一段 16 kHz 单声道 PCM16 WAV（含 44 字节头）。并发调用会排队，避免 native 层卡死。 */
     suspend fun transcribe(wav: ByteArray): String? = withContext(Dispatchers.Default) {
-        val rec = recognizer ?: return@withContext null
-        if (wav.size <= 44) return@withContext null
+        synchronized(lock) { transcribeInner(wav) }
+    }
+
+    private fun transcribeInner(wav: ByteArray): String? {
+        val rec = recognizer ?: return null
+        if (wav.size <= 44) return null
         val n = (wav.size - 44) / 2
         val samples = FloatArray(n)
         for (i in 0 until n) {
@@ -95,7 +101,7 @@ object LocalAsr {
             samples[i] = (((hi shl 8) or lo).toShort().toFloat()) / 32768f
         }
         val stream = rec.createStream()
-        try {
+        return try {
             stream.acceptWaveform(samples, sampleRate = 16000)
             rec.decode(stream)
             rec.getResult(stream).text?.takeIf { it.isNotBlank() }

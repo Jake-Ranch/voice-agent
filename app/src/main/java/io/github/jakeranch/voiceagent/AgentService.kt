@@ -21,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -28,9 +29,9 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
- * 常驻语音管家：
- * 文本指令队列 + 唤醒词（本地）→ 本地识别 → DeepSeek 决策 → 无障碍执行 → TTS 朗读。
- * 用户可见内容进 ChatBus（气泡），调试内容进 LogBus（日志面板）。
+ * 常驻语音管家“小千”：
+ * 唤醒词 → 本地识别 → 技能/DeepSeek 决策 → 无障碍执行 → 朗读结果。
+ * 全程不需要点屏幕。
  */
 class AgentService : Service() {
 
@@ -41,6 +42,11 @@ class AgentService : Service() {
                 StateBus.set(StateBus.State.IDLE)
             },
     )
+    /** 中断标志：技能和主循环共用同一个来源。 */
+    private var abortFlag: Boolean
+        get() = abortRequested
+        set(v) { abortRequested = v }
+
     private lateinit var speaker: Speaker
     private var loopJob: Job? = null
 
@@ -52,11 +58,8 @@ class AgentService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        // adb 调试入口：am start-foreground-service ... --es text "指令"
         val typed = intent?.getStringExtra("text")
-        if (!typed.isNullOrBlank()) {
-            submitText(typed)
-        }
+        if (!typed.isNullOrBlank()) submitText(typed)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIFICATION_ID, build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
@@ -90,10 +93,14 @@ class AgentService : Service() {
     private suspend fun loop() {
         LocalAsr.ensureInit(this)
         speaker = withContext(Dispatchers.Main) { Speaker(this@AgentService) }
-        LogBus.log("语音服务已启动")
+        // 远程日志：投递到电脑上的调试服务器
+        LogShip.url = prefs().getString("logship_url", LogShip.DEFAULT_URL).orEmpty()
+        LogShip.enabled = true
+        LogBus.log("小千已启动 · " + android.os.Build.MODEL + " / Android " + android.os.Build.VERSION.RELEASE)
+        LogBus.log("本机IP " + localIp() + " → 日志投递 " + LogShip.url)
         while (true) {
+          try {
             updateNotification()
-            // 手动终止：回到待机
             if (abortFlag) {
                 abortFlag = false
                 StateBus.partialText = ""
@@ -101,10 +108,35 @@ class AgentService : Service() {
                 LogBus.log("已手动终止，回到待机")
                 continue
             }
-            // 0) 键盘输入的文本指令优先处理
+            if (skipWakeOnce) {
+                skipWakeOnce = false
+                beep()
+                StateBus.set(StateBus.State.LISTENING)
+                toast("我在听，请说指令")
+                StateBus.partialText = ""
+                LogBus.log("被打断后直接听下一句…")
+                startListeningIndicator()
+                val wav2 = recordUtterance(maxIdleSeconds = 20, partial = true, silenceOverride = 3_000L)
+                stopListeningIndicator()
+                val cmd2 = wav2?.let { LocalAsr.transcribe(it) }
+                StateBus.partialText = ""
+                if (!cmd2.isNullOrBlank()) {
+                    StateBus.lastHeard = cmd2.trim()
+                    LogBus.log("新指令：" + cmd2)
+                    val job2 = scope.launch { runCatching { handleCommand(cmd2) } }
+                    execJob = job2
+                    try { job2.join() } finally { execJob = null }
+                    abortFlag = false
+                }
+                continue
+            }
             val typed = textQueue.poll()
             if (typed != null) {
-                processCommand(typed)
+                startBargeIn()
+                val job = scope.launch { runCatching { handleCommand(typed) } }
+                execJob = job
+                try { job.join() } finally { execJob = null; stopBargeIn() }
+                abortFlag = false
                 continue
             }
             if (!LocalAsr.isReady) {
@@ -112,427 +144,1090 @@ class AgentService : Service() {
                     StateBus.set(StateBus.State.FAULT)
                     LogBus.log("模型加载失败：" + (LocalAsr.lastError ?: "未知"))
                 }
-                delay(3_000)
+                delay(2_000)
                 continue
             }
-            // 1) 等唤醒词（15 秒一片，中途可插入文本指令）
-            StateBus.set(StateBus.State.IDLE)
-            var wakeText: String? = null
-            for (i in 0 until 4) {
-                val t = textQueue.poll()
-                if (t != null) {
-                    processCommand(t)
-                    break
-                }
-                val wav = recordUtterance(maxIdleSeconds = 15)
-                val txt = wav?.let { LocalAsr.transcribe(it) }
-                if (!txt.isNullOrBlank()) {
-                    wakeText = txt
-                    break
-                }
+            if (!hasMicPermission()) {
+                StateBus.set(StateBus.State.FAULT)
+                LogBus.log("没有麦克风权限，服务空转中")
+                delay(5_000)
+                continue
             }
-            val wake = wakeText ?: continue
-            LogBus.log("听到：$wake") // 调试日志，不进气泡
-            if (WAKE_WORDS.none { wake.contains(it) }) continue
+            // 自己还在说话就别开麦，否则会把自己的声音当成指令
+            var waitSpeak = 0
+            while (speaker.isReady && speaker.speaking && waitSpeak < 100) { delay(200); waitSpeak++ }
+            LogBus.log("待机：等待唤醒词")
+            StateBus.set(StateBus.State.IDLE)
+            val wav = recordUtterance(maxIdleSeconds = 10, silenceOverride = 1_200L)
+            val heard = wav?.let { LocalAsr.transcribe(it) }
+            if (heard.isNullOrBlank()) continue
+            LogBus.log("听到：${heard}")
+            if (!isWakeWord(heard)) continue
             LogBus.log("唤醒成功")
-
-            // 2) 唤醒：柔和短促提示音，进入倾听
+            wakeScreen()
             beep()
             StateBus.set(StateBus.State.LISTENING)
-            speaker.speak("在的")
-            delay(1_200)
+            toast("我在听，请说指令")
+            // 不先念"在的"：TTS 会和麦克风抢声音，用户也常在这句里就把话说完了。
+            // 先开录，等拿到指令再出声。
+            delay(120)
             StateBus.partialText = ""
-            val cmdWav = recordUtterance(maxIdleSeconds = 30, partial = true)
-            val cmd = cmdWav?.let { LocalAsr.transcribe(it) }
+            LogBus.log("开始听指令…")
+            startListeningIndicator()
+            val cmdWav = recordUtterance(maxIdleSeconds = 30, partial = true, silenceOverride = 3_000L)
+            stopListeningIndicator()
+            LogBus.log("录音结束 " + (cmdWav?.size ?: 0) / 1024 + "KB")
+            var cmd = cmdWav?.let { LocalAsr.transcribe(it) }
             StateBus.partialText = ""
             if (cmd.isNullOrBlank()) {
+                LogBus.log("这一轮没听到人说话")
+                ChatBus.agent("（没听清，再说一次「小千小千」）")
+                speaker.speak("没听清")
                 StateBus.set(StateBus.State.IDLE)
                 continue
             }
-            ChatBus.user(cmd)
-            LogBus.log("指令：$cmd")
-            processCommand(cmd)
+            cmd = cmd.trim()
+            // 用户又喊了一遍唤醒词：当作重新待命，不执行
+            if (isWakeWord(cmd) && cmd.length <= 12) {
+                LogBus.log("只听到唤醒词：" + cmd)
+                StateBus.set(StateBus.State.IDLE)
+                continue
+            }
+            LogBus.log("指令：" + cmd)
+            startBargeIn()
+            val job = scope.launch {
+                try {
+                    handleCommand(cmd)
+                } catch (t: kotlinx.coroutines.CancellationException) {
+                    LogBus.log("任务被取消（打断）")
+                } catch (t: Throwable) {
+                    LogBus.log("执行异常：" + t.javaClass.simpleName + " " + (t.message ?: ""))
+                }
+            }
+            execJob = job
+            try { job.join() } finally { execJob = null; stopBargeIn() }
+            abortFlag = false
             StateBus.set(StateBus.State.IDLE)
-            delay(2_500)
+            speaker.awaitIdle(25_000)
+            delay(800)
+          } catch (t: Throwable) {
+            // 任何一轮出错都不能让整个助手停摆
+            LogBus.log("循环异常：" + t.javaClass.simpleName + " " + (t.message ?: ""))
+            StateBus.set(StateBus.State.IDLE)
+            delay(2_000)
+          }
         }
     }
 
-    private suspend fun processCommand(cmd: String) {
-        StateBus.set(StateBus.State.WORKING)
-        LogBus.log("正在调用大模型…")
-        val key = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
-            .getString("deepseek_key", "").orEmpty()
-        if (key.isBlank()) {
-            LogBus.log("缺少 DeepSeek key")
-            val msg = "请先在设置里填写 DeepSeek 密钥"
-            ChatBus.agent(msg)
-            speaker.speak(msg)
+    // ───────────────────── 指令入口 ─────────────────────
+
+    /** 最近一次"只填字、没发出去"的指令；主人后面单说「发送」时用它。 */
+    @Volatile
+    private var pendingCommand: String? = null
+
+    private suspend fun handleCommand(raw: String) {
+        val bare = raw.trim().trimEnd('。', '！', '!', ' ', '，', ',')
+        // 单说「发送」：把上一次没发的那句补上发送
+        if (bare == "发送" || bare == "发出去" || bare == "发出去吧" || bare == "发吧" || bare == "确认发送") {
+            val p = pendingCommand
+            if (p != null) {
+                pendingCommand = null
+                ChatBus.user("发送")
+                LogBus.log("补发送：" + p)
+                handleCommand(p + "，发送")
+            } else {
+                speak("现在没有等着发送的内容")
+            }
             return
         }
-        // 多步循环：每轮执行一个动作，把已完成步骤和新屏幕塞回给大模型，直到 done
-        val history = StringBuilder()
-        val timeFmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
-        var tapStreak = 0
-        var stuckStreak = 0
-        var lastStepKey = ""
-        try {
-            for (step in 1..MAX_STEPS) {
-            // 手动终止检查
-            if (abortFlag) {
-                abortFlag = false
-                StateBus.partialText = ""
-                StateBus.set(StateBus.State.IDLE)
-                val m = "已手动终止，回到待机"
-                ChatBus.agent(m)
-                speaker.speak(m)
-                return
-            }
-            // 连续点击 6 次没进展：强制停下
-            if (tapStreak >= 6) {
-                val m = "连续点击没有进展，我先停下来了"
-                LogBus.log(m)
-                ChatBus.agent(m)
-                speaker.speak(m)
-                beep(ack = false)
-                return
-            }
-            // 同一个动作重复 3 次：强制停下（防 open_app 死循环）
-            if (stuckStreak >= 3) {
-                val m = "同一个操作重复了几次都没进展，我先停下来了"
-                LogBus.log(m)
-                ChatBus.agent(m)
-                speaker.speak(m)
-                beep(ack = false)
-                return
-            }
-            val screen = runCatching { HandsService.instance?.dumpText() }.getOrNull() ?: ""
-            val now = timeFmt.format(java.util.Date())
-            val hint = if (tapStreak >= 3) {
-                "⚠️ 注意：已经连续点击 $tapStreak 次，屏幕似乎没有变化。请换一种方式（用 type 输入文字、滑一滑、或直接告诉主人卡在哪里）。\n"
-            } else {
-                ""
-            }
-            val prompt = "主人指令：$cmd\n现在时间：$now\n已完成步骤：${history.ifEmpty { "无" }}\n${hint}当前屏幕文本（${screen.length} 字）：\n$screen"
-            val t0 = System.currentTimeMillis()
-            val reply = Brain.ask(key, prompt)
-            LogBus.log("大脑耗时 ${System.currentTimeMillis() - t0} ms")
-            if (reply == null) {
-                LogBus.log("大脑无回应（key 或网络问题）")
-                val msg = "大脑没有回应，请检查密钥和网络"
-                ChatBus.agent(msg)
-                speaker.speak(msg)
-                return
-            }
-            LogBus.log("第${step}步 大脑：$reply")
-            val obj = runCatching { JSONObject(reply.trim()) }.getOrNull()
-            if (obj == null) {
-                ChatBus.agent(reply.take(200))
-                speaker.speak(reply.take(200))
-                return
-            }
-            val action = obj.optString("action")
-            if (action == "done" || action == "answer") {
-                val t = obj.optString("text").ifBlank { "完成" }
-                ChatBus.agent(t)
-                speaker.speak(t)
-                beep(ack = false)
-                return
-            }
-            if (action == "set_alarm") {
-                // 闹钟一步到位，无论成败都结束本轮，避免死循环重试
-                val minutes = obj.optInt("minutes", 0)
-                val msg = if (minutes <= 0) "没听懂要多久后提醒" else setAlarm(minutes)
-                ChatBus.agent(msg)
-                speaker.speak(msg)
-                beep(ack = false)
-                return
-            }
-            val human = performStep(obj)
-            ChatBus.agent(human)
-            history.append("步骤$step：$human\n")
-            // 防重复：连续点击类操作计数，超过 3 次在提示里警告大模型
-            if (action == "tap_xy" || action == "tap_text") {
-                tapStreak++
-            } else {
-                tapStreak = 0
-            }
-            // 完全相同动作（含 open_app）重复计数
-            val stepKey = action + "|" + obj.optString("text") + "|" +
-                obj.optDouble("x", -1.0) + "," + obj.optDouble("y", -1.0)
-            if (stepKey == lastStepKey) {
-                stuckStreak++
-            } else {
-                lastStepKey = stepKey
-                stuckStreak = 1
-            }
-            delay(1_800) // 等界面变化
+        val (cmd, wantSend) = normalize(raw)
+        StateBus.lastHeard = raw.trim()
+        StateBus.pendingSend = false
+        if (cmd.isBlank()) return
+        ChatBus.user(raw)
+        // 语音急停：主人不能碰屏幕，必须能喊停
+        if (cmd == "停" || cmd == "停止" || cmd == "停下" || cmd == "别动" ||
+            cmd == "暂停" || cmd.contains("别操作了") || cmd.contains("停下")
+        ) {
+            abortFlag = true
+            lastReply = "好，停下来了"
+            speak("好，停下来了")
+            return
         }
+        // 没听清时让主人可以喊"再说一次"
+        if (cmd.contains("再说一次") || cmd.contains("重复一遍") || cmd.contains("再说一遍")) {
+            if (lastReply.isNotBlank()) {
+                speaker.speak(lastReply)
+                if (!speaker.isReady) toast(lastReply)
+            } else {
+                speak("刚才没有说什么")
+            }
+            return
+        }
+        // 调试：说"锁屏"把屏幕关掉，用来测息屏状态下的唤醒
+        if (cmd == "锁屏" || cmd == "关闭屏幕") {
+            val h = HandsService.await(3_000)
+            val ok = h?.lockScreen() == true
+            LogBus.log("锁屏指令：$ok")
+            speak(if (ok) "已锁屏" else "锁屏失败")
+            return
+        }
+        // 调试：说"试音3"试第 3 号音色
+        Regex("^试音\\s*(\\d{1,3})$").find(cmd)?.let {
+            val id = it.groupValues[1].toIntOrNull() ?: 0
+            speaker.testVoice(id)
+            speak("正在试第 " + id + " 号音色")
+            return
+        }
+        if (cmd.contains("体检") || cmd.contains("全检") || cmd.contains("全面检查")) {
+            val t = fullCheck()
+            LogBus.log("体检：" + t)
+            speak(t)
+            return
+        }
+        if (cmd.contains("自检") || cmd.contains("检查状态") || cmd == "测试") {
+            speak(selfCheck()); return
+        }
+        // 调试/精确控制：说“点0.5,0.48”或“长按0.5,0.48”
+        val tapMatch = Regex("^(点|点击|长按)\\s*([0-9.]+)[,，\\s]+([0-9.]+)$").find(cmd)
+        if (tapMatch != null) {
+            val hands = HandsService.await(6_000)
+            val fx = tapMatch.groupValues[2].toFloatOrNull() ?: 0.5f
+            val fy = tapMatch.groupValues[3].toFloatOrNull() ?: 0.5f
+            val ok = if (tapMatch.groupValues[1] == "长按") hands?.longPressFraction(fx, fy) == true
+                     else hands?.tapByFraction(fx, fy) == true
+            speak(if (ok) "点了 " + fx + "," + fy else "点击失败")
+            return
+        }
+        if (cmd.startsWith("粘贴测试")) {
+            val rest = cmd.removePrefix("粘贴测试").trim()
+            val parts = rest.split(" ", limit = 2)
+            val c = parts.getOrNull(0)?.split(",")
+            val fx = c?.getOrNull(0)?.toFloatOrNull() ?: 0.38f
+            val fy = c?.getOrNull(1)?.toFloatOrNull() ?: 0.55f
+            val t = parts.getOrNull(1) ?: "hello"
+            val hands = HandsService.await(6_000)
+            val ok = hands?.pasteViaMenu(t, fx, fy) == true
+            speak("粘贴结果：" + ok)
+            return
+        }
+        if (cmd.startsWith("打字")) {
+            val t = cmd.removePrefix("打字").trim()
+            val hands = HandsService.await(6_000)
+            val a = hands?.typeText(t) == true
+            val b = !a && hands?.typeWithoutNode(t) == true
+            val c = !a && !b && hands?.pasteViaMenu(t) == true
+            speak("输入结果：树=" + a + " 输入法=" + b + " 粘贴=" + c)
+            return
+        }
+        if (cmd.startsWith("点发送")) {
+            val hands = HandsService.await(6_000)
+            var ok = hands?.sendViaIme() == true
+            if (!ok) {
+                hands?.tapByFraction(0.86f, 0.55f)
+                ok = true
+            }
+            speak(if (ok) "点发送了" else "没点到发送")
+            return
+        }
+        if (cmd.contains("读屏") || cmd == "dump") {
+            val t = HandsService.instance?.dumpText().orEmpty()
+            LogBus.log("读屏(" + t.length + "字)：" + t.take(2000))
+            speak("屏幕文字共 " + t.length + " 字，已写入日志")
+            return
+        }
+        LogBus.log("指令：${cmd}（自动发送=${wantSend}）")
+        try {
+            if (trySkill(cmd, wantSend)) return
+            runAgent(cmd, wantSend)
         } catch (t: Throwable) {
-            LogBus.log("指令处理异常：${t.javaClass.simpleName}: ${t.message}")
-            val m = "内部出错了，已回到待机"
+            LogBus.log("处理异常：${t.javaClass.simpleName}: ${t.message}")
+            val m = "出错了，我先停下来"
             ChatBus.agent(m)
             speaker.speak(m)
             StateBus.set(StateBus.State.IDLE)
-            return
-        }
-        val msg = "任务步骤较多，我先执行到这里"
-        ChatBus.agent(msg)
-        speaker.speak(msg)
-        beep(ack = false)
-    }
-
-    /** 执行一个动作，返回人类可读的描述（不进语音，只在气泡显示）。 */
-    private fun performStep(obj: JSONObject): String {
-        val hands = HandsService.instance
-        val needsHands = obj.optString("action") !in setOf("answer", "done")
-        if (needsHands && hands == null) return "请先开启无障碍权限（设置里的按钮）"
-        return when (obj.optString("action")) {
-            "tap_text" -> {
-                val t = obj.optString("text")
-                if (hands?.tapByText(t) == true) "已点击「$t」" else "没有找到要点的按钮"
-            }
-            "tap_xy" -> {
-                hands?.tapByFraction(
-                    obj.optDouble("x", 0.5).toFloat(),
-                    obj.optDouble("y", 0.5).toFloat(),
-                )
-                "已点击屏幕"
-            }
-            "type" -> {
-                val t = obj.optString("text")
-                val ok = hands?.typeText(t) == true
-                if (ok) {
-                    "已输入"
-                } else {
-                    // 诊断：屏幕树打进日志 + 复制到剪贴板，用户直接粘贴发给开发者
-                    val tree = hands?.dumpText().orEmpty().take(3000)
-                    LogBus.log("输入失败。当前屏幕树：\n$tree")
-                    runCatching {
-                        val cm = getSystemService(Context.CLIPBOARD_SERVICE)
-                            as android.content.ClipboardManager
-                        cm.setPrimaryClip(
-                            android.content.ClipData.newPlainText("voice_debug", tree),
-                        )
-                    }
-                    "没有可输入的输入框（屏幕结构已复制到剪贴板，粘贴发给开发者即可）"
-                }
-            }
-            "enter" -> {
-                if (hands?.pressEnter() == true) "已按回车" else "无法按回车"
-            }
-            "swipe" -> {
-                hands?.swipe(
-                    obj.optDouble("x1", 0.5).toFloat(), obj.optDouble("y1", 0.8).toFloat(),
-                    obj.optDouble("x2", 0.5).toFloat(), obj.optDouble("y2", 0.2).toFloat(),
-                )
-                "已滑动屏幕"
-            }
-            "back" -> {
-                hands?.back()
-                "已返回"
-            }
-            "home" -> {
-                hands?.home()
-                "已回到桌面"
-            }
-            "open_app" -> {
-                val q = obj.optString("text")
-                val err = hands?.openApp(q)
-                if (err == null) "已打开「$q」" else err
-            }
-            else -> obj.optString("text").ifBlank { "完成" }
         }
     }
 
     /**
-     * 设置 X 分钟后的闹钟。三级降级：
-     * 1) 无障碍服务启动（系统绑定有豁免）：全自动 → 预填界面；
-     * 2) 后台直跳（旧路径）；
-     * 3) 通知兜底：点一下通知打开预填好的闹钟。
+     * 整理识别文本：结尾的“发送/发出去”当作发送指令并去掉；
+     * “玫瑰/玫瑰表情”→ 🌹。
      */
-    private fun setAlarm(minutes: Int): String {
-        val viaHands = HandsService.instance?.setAlarm(minutes)
-        if (viaHands != null && !viaHands.contains("被拦")) return viaHands
+    private fun normalize(raw: String): Pair<String, Boolean> {
+        var s = raw.trim().replace(Regex("[。！？!?.\\s]+$"), "")
+        // 把误录进来的唤醒词去掉
+        s = s.replace(Regex("^(小千小千|小千|小签|小谦|小芊)[，,。.!！]?"), "").trim()
+        var send = false
+        val tail = Regex("(然后|最后|就)?(发送|发出去|发出去吧|发出|发吧)(吧|啊|呀)?$")
+        if (tail.containsMatchIn(s)) {
+            send = true
+            s = s.replace(tail, "").trim()
+        }
+        s = s.replace(Regex("[，,]?\\s*(再|然后)?(加|带|附)(上|个|一个)?(一个)?(玫瑰|玫瑰花)(表情|表情包)?"), "🌹")
+        s = s.replace(Regex("(加|带|附)(上|个|一个)?(一个)?(玫瑰|玫瑰花)(表情|表情包)"), "🌹")
+        return s to send
+    }
 
-        val cal = java.util.Calendar.getInstance()
-        cal.add(java.util.Calendar.MINUTE, minutes)
-        val hh = cal.get(java.util.Calendar.HOUR_OF_DAY)
-        val mm = cal.get(java.util.Calendar.MINUTE)
-        fun mkIntent(skipUi: Boolean) = Intent(android.provider.AlarmClock.ACTION_SET_ALARM)
-            .putExtra(android.provider.AlarmClock.EXTRA_HOUR, hh)
-            .putExtra(android.provider.AlarmClock.EXTRA_MINUTES, mm)
-            .putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, "语音管家提醒")
-            .putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, skipUi)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val auto = try { startActivity(mkIntent(true)); true } catch (e: Exception) { false }
-        if (auto) return "已设置 $minutes 分钟后（$hh:$mm）的闹钟"
-        val ui = try { startActivity(mkIntent(false)); true } catch (e: Exception) { false }
-        if (ui) return "闹钟已预填好（$hh:$mm），点一下保存即可"
+    // ───────────────────── 固定技能 ─────────────────────
 
-        // 通知兜底：点通知 = 用户主动操作，系统允许打开界面
-        return try {
-            val pi = PendingIntent.getActivity(
-                this, 9, mkIntent(false),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                nm.getNotificationChannel("voice_agent_alarm") == null
-            ) {
-                nm.createNotificationChannel(
-                    NotificationChannel("voice_agent_alarm", "闹钟提醒", NotificationManager.IMPORTANCE_HIGH),
-                )
+    private suspend fun trySkill(cmd: String, send: Boolean): Boolean {
+        val key = apiKey()
+        val looksWeChat = cmd.contains("微信") || cmd.contains("发消息") || cmd.contains("发个消息")
+        val looksFile = cmd.contains("文件") || cmd.contains("word") || cmd.contains("Word") || cmd.contains("文档")
+        val lower = cmd.lowercase()
+        val looksTaxi = cmd.contains("打车") || cmd.contains("滴滴") || lower.contains("didi") ||
+            cmd.contains("叫车") || cmd.contains("叫辆") || cmd.contains("叫一辆") ||
+            cmd.contains("专车") || cmd.contains("出租车") || cmd.contains("网约车")
+        val looksTransit = cmd.contains("地铁") || cmd.contains("公交") || cmd.contains("怎么去") || cmd.contains("要多久")
+        // 语音撤回：把上一句放回输入框，主人可以二次修改
+        if (cmd.contains("撤回") && (cmd.contains("刚刚") || cmd.contains("刚才") || cmd.contains("上一句") || cmd.contains("说错"))) {
+            // 跳过「撤回…」这句本身，取它前面那句
+            val last = ChatBus.snapshot().filterIsInstance<ChatBus.Msg.User>().lastOrNull { it.text != cmd }
+            if (last != null) {
+                StateBus.requestUndo(last.text)
+                LogBus.log("撤回：" + last.text)
+                speak("好，已经放回输入框，你改。")
+            } else {
+                speak("没有可以撤回的话。")
             }
-            val n = Notification.Builder(this, "voice_agent_alarm")
-                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                .setContentTitle("点击设置 $minutes 分钟后的闹钟")
-                .setContentText("目标时间 $hh:$mm")
-                .setContentIntent(pi)
-                .setAutoCancel(true)
-                .build()
-            nm.notify(9, n)
-            "系统拦了自动跳转，已发通知：点一下通知即可打开预填好的闹钟（$hh:$mm）"
-        } catch (e: Exception) {
-            LogBus.log("setAlarm 通知兜底失败：${e.message}")
-            "设置闹钟失败"
+            return true
+        }
+
+        // 系统级「一句话办事」：打电话 / 闹钟 / 计时 / 音乐 / 音量 / 截屏 / 短信
+        systemSkill(cmd, send)?.let { msg ->
+            speak(msg)
+            return true
+        }
+
+        if (!looksWeChat && !looksFile && !looksTaxi && !looksTransit) return false
+        if (HandsService.await(8_000) == null) {
+            speak("无障碍服务还没开启，先在设置里打开“小千操作”")
+            return true
+        }
+        if (key.isBlank()) return false
+        StateBus.set(StateBus.State.WORKING)
+
+        if ((looksWeChat && !looksTaxi) || looksFile) {
+            val info = extractWeChat(key, cmd)
+            var contact = info?.optString("contact", "")?.trim().orEmpty()
+            if (contact.isBlank() || contact == "null") {
+                // 大模型抽取失败时用规则兜底：给XXX发微信/消息
+                val m = Regex("给(.{1,12}?)(发|发送)(一?条|个)?(微信|消息|信息)").find(cmd)
+                contact = m?.groupValues?.get(1)?.trim().orEmpty()
+                LogBus.log("规则抽联系人：" + contact)
+            }
+            if (contact.isBlank()) return false
+            val info2 = info ?: org.json.JSONObject().apply {
+                put("contact", contact)
+                put("message", cmd.substringAfter("说", "").substringAfter("：", "").trim())
+                put("file", "null")
+            }
+            val file = info2.optString("file", "").trim().let { if (it == "null") "" else it }
+            val message = info2.optString("message", "").trim().let { if (it == "null") "" else it }
+            if (file.isNotBlank()) {
+                announce("好的，我把文件 " + file + " 发给" + contact + "。")
+                say("正在把" + file + "发给" + contact)
+                val hh = HandsService.await(8_000)
+                val err = if (hh != null && hh.currentPackage().contains("tencent.mm")) {
+                    Skills.wechatSendFileVision(contact, file)
+                } else {
+                    Skills.wechatSendFile(contact, file)
+                }
+                if (err == null) { speak("文件已经发给" + contact + "了"); return true }
+                LogBus.log("发文件技能失败：" + err + "，改走大模型")
+                return false
+            }
+            if (message.isBlank()) return false
+            // 只有明确说了「发送」才真发；不采信抽取模型自作主张的 send 字段
+            val autoSend = send || cmd.contains("发送") || message.endsWith("发送")
+            val text = message.removeSuffix("发送").trim()
+            if (!autoSend) {
+                pendingCommand = cmd
+                StateBus.pendingSend = true
+                LogBus.log("待发送：已把文字留在输入框，等主人说「发送」")
+            } else {
+                pendingCommand = null
+                StateBus.pendingSend = false
+            }
+            announce(
+                "好的，我给" + contact + "发消息，内容是" + text.take(24) +
+                    if (autoSend) "，说完就发出去。" else "，先不发送，等你说发送。",
+            )
+            say("正在给${contact}发消息")
+            // 微信不暴露控件树 → 直接把微信拉到前台，用视觉模式操作
+            val h = HandsService.await(8_000)
+            if (h != null && !h.currentPackage().contains("tencent.mm")) {
+                h.openApp("微信")
+                delay(3_000)
+            }
+            val err = if (h != null && h.currentPackage().contains("tencent.mm")) {
+                LogBus.log("微信界面不可读控件，走视觉技能")
+                Skills.wechatSendVision(contact, text, autoSend)
+            } else {
+                Skills.wechatSendMessage(contact, text, autoSend)
+            }
+            if (err == null) {
+                speak(if (autoSend) "已经发给${contact}了" else "已经输入好了，说“发送”我就发出去")
+                return true
+            }
+            LogBus.log("发消息技能失败：${err}，改走大模型")
+            return false
+        }
+
+        if (looksTaxi) {
+            val info = Brain.extract(key,
+                "从语音里抽取打车信息，输出 {\"from\":\"起点或null\",\"to\":\"终点\",\"when\":\"什么时候上车，如 2小时后\",\"send\":false}",
+                cmd) ?: return false
+            val obj = runCatching { JSONObject(info) }.getOrNull() ?: return false
+            val to = obj.optString("to", "").trim().let { if (it == "null") "" else it }
+            val from = obj.optString("from", "").trim().let { if (it == "null") "" else it }
+            val whenText = obj.optString("when", "").trim().let { if (it == "null") "" else it }
+            if (to.isBlank()) return false
+            if (cmd.contains("微信")) {
+                speak("正在微信里打开打车")
+                val resWx = Skills.wechatTaxiPreview(to)
+                if (resWx != null) { speak(resWx); return true }
+            }
+            announce(
+                "好的，帮你叫车去" + to +
+                    (if (whenText.isNotBlank()) "，" + whenText + "上车" else "") +
+                    "。只走到呼叫前，不替你按。",
+            )
+            say("正在高德里打开去" + to + "的打车")
+            val res = Skills.taxiPreview(to)
+            if (res != null) {
+                speak(res)
+                return true
+            }
+            val hint = "主人要打车去" + to + "，上车时间" + whenText.ifBlank { "现在" } + "。请在高德地图里完成打车，停在“呼叫”前。"
+            return runAgent(hint, false)
+        }
+
+        if (looksTransit) {
+            val info = Brain.extract(key,
+                "从语音里抽取路线查询，输出 {\"dest\":\"目的地\",\"lat\":数字或null,\"lon\":数字或null}",
+                cmd) ?: return false
+            val obj = runCatching { JSONObject(info) }.getOrNull() ?: return false
+            val dest = obj.optString("dest", "").trim()
+            if (dest.isBlank()) return false
+            val lat = if (obj.isNull("lat")) null else obj.optDouble("lat")
+            val lon = if (obj.isNull("lon")) null else obj.optDouble("lon")
+            announce("好的，我查一下去" + dest + "的公交地铁要多久。")
+            say("正在查去${dest}的公交路线")
+            val answer = Skills.transitMinutes(dest, lat, lon)
+            if (answer != null) { speak(answer); return true }
+            return runAgent("用高德地图查一下从现在去${dest}坐地铁要多久，把结果读给主人听", false)
+        }
+        return false
+    }
+
+    private fun extractWeChat(key: String, cmd: String): JSONObject? {
+        val json = Brain.extract(key,
+            "从语音里抽取发微信的要素。输出 {\"contact\":\"联系人备注名\",\"message\":\"要发的文字原文（不要带“发送”两个字，不要改写）\",\"file\":\"要发的文件名或null\",\"send\":true/false}",
+            cmd) ?: return null
+        return runCatching { JSONObject(json) }.getOrNull()
+    }
+
+    // ───────────────────── 大模型通用流程 ─────────────────────
+
+    /** 系统能力分流：命中就执行并返回提示语，没命中返回 null 交给后面的技能/大模型。 */
+    private suspend fun systemSkill(cmd: String, wantSend: Boolean): String? {
+        val ctx = this
+        // 打电话
+        Regex("(?:给|打给|拨打)([^\\s，。]{1,12}?)打电话|打电话给([^\\s，。]{1,12})").find(cmd)?.let { m ->
+            val name = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim()
+            if (name.isNotBlank()) {
+                announce("好的，我给" + name + "拨号。")
+                val num = if (name.all { it.isDigit() || it == '+' }) name
+                else IntentSkills.findPhone(ctx, name)
+                if (num.isNullOrBlank()) return "通讯录里没找到" + name
+                if (!IntentSkills.dial(ctx, num)) return "拨号盘打不开"
+                StateBus.set(StateBus.State.IDLE)
+                return "已经打开" + name + "的拨号盘，号码是" + num + "，你确认后按拨打。"
+            }
+        }
+        // 闹钟
+        if (cmd.contains("闹钟") || (cmd.contains("叫醒") && cmd.contains("点"))) {
+            val (h, mi) = parseClock(cmd) ?: return "没听清要定几点，你再说一遍时间"
+            announce("好的，定 " + h + " 点 " + mi + " 分的闹钟。")
+            if (!IntentSkills.setAlarm(ctx, h, mi)) return "闹钟没设上"
+            return "闹钟已经定在 " + h + " 点 " + mi + " 分。"
+        }
+        // 计时器
+        Regex("计时(\\d{1,3})\\s*(分钟|秒|小时)").find(normalizeCnNumbers(cmd))?.let { m ->
+            val n = m.groupValues[1].toIntOrNull() ?: 0
+            val sec = when (m.groupValues[2]) {
+                "秒" -> n
+                "小时" -> n * 3600
+                else -> n * 60
+            }
+            if (sec > 0) {
+                announce("好的，计时 " + n + " " + m.groupValues[2] + "。")
+                if (IntentSkills.setTimer(ctx, sec)) return "计时开始，到点会响。"
+            }
+        }
+        // 音乐
+        if (cmd.contains("播放音乐") || cmd.contains("放音乐") || cmd.contains("暂停音乐") ||
+            cmd == "暂停" || cmd == "继续播放" || cmd == "播放" || cmd.contains("停止播放")
+        ) {
+            announce("好的。")
+            return if (IntentSkills.mediaPlayPause(ctx)) "已经切到播放或暂停。" else "播放控制没生效"
+        }
+        if (cmd.contains("下一首") || cmd.contains("切歌")) {
+            return if (IntentSkills.mediaNext(ctx)) "下一首。" else "切歌失败"
+        }
+        // 音量
+        if (cmd.contains("音量") || cmd.contains("声音大") || cmd.contains("声音小") ||
+            cmd.contains("静音") || cmd.contains("大声") || cmd.contains("小声")
+        ) {
+            val mute = cmd.contains("静音")
+            val up = cmd.contains("大") || cmd.contains("高")
+            val v = IntentSkills.volume(ctx, if (mute) 0 else if (up) 2 else -2, mute)
+            return when {
+                mute -> "已经静音。"
+                v >= 0 -> {
+                    LogBus.log("音量：现值=" + v + " 方向=" + (if (mute) "静音" else if (up) "大" else "小") + " 格" +
+                        "（android " + android.os.Build.VERSION.SDK_INT + "）")
+                    "音量调到 " + v + " 格。"
+                }
+                else -> "调音量失败"
+            }
+        }
+        // 截屏
+        if (cmd.contains("截屏") || cmd.contains(" screenshot") || cmd.contains("截图")) {
+            val h = HandsService.await(3_000)
+            val ok = h?.takeScreenshotNow() == true
+            return if (ok) "已经截屏，可在相册看到。" else "截屏失败"
+        }
+        // 短信
+        Regex("给([^\\s，。]{1,12}?)发短信说(.+)").find(cmd)?.let { m ->
+            val name = m.groupValues[1]
+            val text = m.groupValues[2].trim()
+            val num = if (name.all { it.isDigit() || it == '+' }) name else IntentSkills.findPhone(ctx, name)
+            if (num.isNullOrBlank()) return "通讯录里没找到" + name
+            announce("好的，给" + name + "发短信说" + text.take(20) + (if (wantSend) "，说完就发。" else "，先不发送。"))
+            return if (IntentSkills.sms(ctx, num, text, wantSend)) "短信已经准备好。" else "短信没发出去"
+        }
+        return null
+    }
+
+    /** 解析"七点/晚上八点半/明早7:10"这类时间。 */
+    private fun cn2int(s: String): Int? {
+        val d = mapOf('零' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4,
+            '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+        if (s.isEmpty()) return null
+        if (s == "十") return 10
+        if (s.length == 1) return d[s[0]]
+        if (s[0] == '十') return 10 + (d[s[1]] ?: return null)
+        if (s[1] == '十') {
+            val tens = d[s[0]] ?: return null
+            return if (s.length == 2) tens * 10 else tens * 10 + (d[s[2]] ?: return null)
+        }
+        return null
+    }
+
+    /** 把「七点」「十二点半」「两分钟」里的中文数字换成阿拉伯数字，方便正则解析。 */
+    private fun normalizeCnNumbers(text: String): String {
+        return Regex("[零一二三四五六七八九十两]{1,4}").replace(text) { m ->
+            cn2int(m.value)?.toString() ?: m.value
+        }
+    }
+    private fun parseClock(cmd: String): Pair<Int, Int>? {
+        val t = normalizeCnNumbers(cmd).replace("：", ":")
+        Regex("(\\d{1,2})[:点时](\\d{1,2})?分?").find(t)?.let {
+            var h = it.groupValues[1].toIntOrNull() ?: return null
+            val mi = it.groupValues[2].toIntOrNull() ?: if (t.contains("半")) 30 else 0
+            val pm = t.contains("下午") || t.contains("晚上") || t.contains("傍晚")
+            if (pm && h < 12) h += 12
+            if (h in 0..23 && mi in 0..59) return h to mi
+        }
+        return null
+    }
+
+    private suspend fun runAgent(cmd: String, wantSend: Boolean, announceFirst: Boolean = true): Boolean {
+        if (announceFirst) announce("好的，我按你说的办：" + cmd.take(28) + "。每做完一步我念给你听。")
+        val key = apiKey()
+        if (key.isBlank()) {
+            speak("请先在设置里填写密钥")
+            return true
+        }
+        StateBus.set(StateBus.State.WORKING)
+        val hands = HandsService.await(8_000) ?: run {
+            speak("无障碍服务还没开启，先在设置里打开“小千操作”")
+            return true
+        }
+        val history = StringBuilder()
+        var lastSig = ""
+        var sameCount = 0
+        var lastAction = ""
+        var visionTried = 0
+        var visionOnly = 0
+        for (step in 1..MAX_STEPS) {
+            if (abortFlag) {
+                abortFlag = false
+                StateBus.partialText = ""
+                StateBus.set(StateBus.State.IDLE)
+                speak("好，停下了")
+                return true
+            }
+            val screen = runCatching { hands.dumpText() }.getOrNull().orEmpty()
+            val pkg = hands.currentPackage()
+            val sig = screen.take(1200)
+            if (sig == lastSig) sameCount++ else sameCount = 0
+            lastSig = sig
+
+            var hint = ""
+            if (sameCount >= 2) hint = "⚠️ 界面连续${sameCount}轮没有变化，换个思路：用 look 看截图，或点别的控件。\n"
+            if (screen.trim().length < 40) {
+                // 这个 App 不暴露控件树（例如微信），只能靠截图 + 视觉模型
+                visionOnly++
+                if (visionOnly > 6) {
+                    speak("这个界面我试了几次还是看不清，先停一下")
+                    return true
+                }
+                LogBus.log("控件树为空（" + pkg + "），转视觉模式 " + visionOnly)
+                val ok = lookAndAct(key, cmd, history.toString(), "现在该点哪里？请看截图里的界面。", "")
+                if (ok) { delay(1_500); continue }
+                speak("这个界面我看不到控件，需要你帮我看一下")
+                return true
+            }
+
+            val prompt = buildString {
+                append("主人指令：${cmd}\n")
+                if (wantSend) append("（主人说了“发送”，能发就发）\n")
+                append("当前应用：${pkg}\n")
+                append("已完成步骤：${history.ifBlank { "无" }}\n")
+                append(hint)
+                append("当前屏幕文字（${screen.length} 字）：\n")
+                append(screen)
+            }
+            val reply = Brain.ask(key, prompt)
+            if (reply == null) {
+                speak("大脑没有回应，检查一下网络")
+                return true
+            }
+            val obj = runCatching { JSONObject(reply.trim()) }.getOrNull()
+            if (obj == null) {
+                say(reply.take(120)); return true
+            }
+            val action = obj.optString("action")
+            LogBus.log("第${step}步：${action} ${obj.toString().take(160)}")
+
+            if (action == "done" || action == "answer") {
+                speak(obj.optString("text").ifBlank { "好了" })
+                return true
+            }
+            if (action == "look") {
+                val question = obj.optString("text").ifBlank { cmd }
+                val looked = lookAndAct(key, cmd, history.toString(), question, screen)
+                visionTried++
+                if (looked) { history.append("步骤${step}：看截图后执行了动作\n"); delay(1_500); continue }
+                history.append("步骤${step}：截图分析没给出可用动作\n")
+                if (visionTried >= 2) { speak("屏幕上我看不太清，需要你帮我看一下"); return true }
+                continue
+            }
+            // 同一动作重复三次直接放弃
+            val actKey = action + obj.optString("text") + obj.optDouble("x") + obj.optDouble("y")
+            if (actKey == lastAction) sameCount++ else sameCount = 0
+            lastAction = actKey
+            if (sameCount >= 3) {
+                val looked = lookAndAct(key, cmd, history.toString(), "刚才重复点击没用，看看现在该点哪里", screen)
+                if (looked) { delay(1_500); continue }
+                speak("这一步卡住了，先停一下")
+                return true
+            }
+
+            val human = performStep(obj)
+            LogBus.log("执行结果：${human}")
+            if (human != null) history.append("步骤${step}：${human}\n")
+            delay(if (action == "wait") 0 else 1_400)
+        }
+        speak("步骤有点多，先做到这里")
+        return true
+    }
+
+    /** 截图（带编号网格）+ 视觉模型 → 执行下一步。 */
+    private suspend fun lookAndAct(
+        key: String, cmd: String, history: String, question: String, screenText: String,
+    ): Boolean {
+        val hands = HandsService.instance ?: return false
+        val visionKey = prefs().getString("zhipu_key", "").orEmpty()
+        if (visionKey.isBlank()) {
+            LogBus.log("没有视觉模型密钥，跳过看截图")
+            return false
+        }
+        val obj = Vision.decide(visionKey, hands, question.ifBlank { cmd }, history) ?: return false
+        val cell = obj.optString("cell")
+        if (cell.isNotBlank()) {
+            val p = Vision.parseCell(cell) ?: return false
+            hands.tapByFraction(p.first, p.second)
+            LogBus.log("视觉点击 " + cell + " -> " + p.first + "," + p.second)
+            return true
+        }
+        if (obj.optString("action") == "done") {
+            obj.optString("why").takeIf { it.isNotBlank() }?.let { LogBus.log("视觉：已完成 " + it) }
+            return true
+        }
+        return false
+    }
+
+    private fun extractJson(text: String): String? {
+        val start = text.indexOf('{')
+        val end = text.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return text.substring(start, end + 1)
+    }
+
+    /** 执行一个动作，返回人类可读描述；null 表示无需记录。 */
+    private fun performStep(obj: JSONObject): String? {
+        val hands = HandsService.instance ?: return "无障碍没开"
+        return when (obj.optString("action")) {
+            "tap_text" -> {
+                val t = obj.optString("text")
+                if (hands.tapByText(t) || hands.tapByTextContains(t)) "点了「${t}」" else "屏幕上没有「${t}」"
+            }
+            "tap_id" -> {
+                val id = obj.optString("text")
+                if (hands.tapById(id)) "按 id 点了 ${id}" else "没有 id 为 ${id} 的控件"
+            }
+            "tap_xy" -> {
+                hands.tapByFraction(obj.optDouble("x", 0.5).toFloat(), obj.optDouble("y", 0.5).toFloat())
+                "点了屏幕 (${obj.optDouble("x")},${obj.optDouble("y")})"
+            }
+            "long_press" -> {
+                hands.longPressFraction(obj.optDouble("x", 0.5).toFloat(), obj.optDouble("y", 0.5).toFloat())
+                "长按了屏幕"
+            }
+            "type" -> {
+                val t = obj.optString("text")
+                when {
+                    hands.typeText(t) -> "输入了「${t.take(30)}」"
+                    hands.typeWithoutNode(t) -> "直接输入了「${t.take(30)}」"
+                    else -> "没有找到输入框"
+                }
+            }
+            "send" -> {
+                var t = obj.optString("text")
+                if (hands.findInputBox() == null) hands.tapByFraction(0.4f, 0.93f)
+                val typed = hands.typeText(t)
+                Thread.sleep(400)
+                val sent = hands.pressSend()
+                when {
+                    typed && sent -> "输入并发送了「${t.take(30)}」"
+                    typed -> "输入了「${t.take(30)}」，但没找到发送键"
+                    else -> "消息输不进去"
+                }
+            }
+            "enter" -> if (hands.pressImeEnter()) "按了回车" else "无法按回车"
+            "swipe" -> {
+                hands.swipe(
+                    obj.optDouble("x1", 0.5).toFloat(), obj.optDouble("y1", 0.8).toFloat(),
+                    obj.optDouble("x2", 0.5).toFloat(), obj.optDouble("y2", 0.2).toFloat(),
+                )
+                "滑了一下"
+            }
+            "scroll" -> {
+                val ok = if (obj.optString("dir") == "up") hands.scrollBackward() else hands.scrollForward()
+                if (ok) "翻了页" else "这里不能翻页"
+            }
+            "back" -> { hands.back(); "返回" }
+            "home" -> { hands.home(); "回到桌面" }
+            "recents" -> { hands.recents(); "打开多任务" }
+            "wait" -> { Thread.sleep(obj.optLong("ms", 1200).coerceIn(200, 5000)); "等了一下" }
+            "open_app" -> {
+                val q = obj.optString("text")
+                val err = hands.openApp(q)
+                if (err == null) "打开了「${q}」" else err
+            }
+            else -> obj.optString("text").takeIf { it.isNotBlank() }
         }
     }
 
-    /** 唤醒提示音：柔和、短促（用媒体流，MIUI 上提示流常被静音）。 */
+    // ───────────────────── 语音 I/O ─────────────────────
+
+    private fun toast(text: String) {
+        if (text.isBlank()) return
+        runCatching {
+            android.os.Handler(mainLooper).post {
+                android.widget.Toast.makeText(applicationContext, text, android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private var bargeJob: kotlinx.coroutines.Job? = null
+    private var execJob: kotlinx.coroutines.Job? = null
+    /** 被打断后：不用再喊一遍唤醒词，直接听下一句。 */
+    @Volatile
+    private var skipWakeOnce = false
+
+    /** 是不是在喊唤醒词：严格词表 + 近似兜底（"老千/小签/小芊"这类误听也要认）。 */
+    private fun isWakeWord(text: String): Boolean {
+        val t = text.replace(" ", "").trim('。', '！', '，', ',', '.', '?')
+        if (t.isEmpty()) return false
+        if (WAKE_WORDS.any { t.contains(it) }) return true
+        // 同音兜底：小悉常被听成 小溪/小西/小希/小夕/小熙，只要带「小」+ 任一同音字就算唤醒
+        if (t.length <= 8 && t.contains("小") &&
+            (t.contains("悉") || t.contains("西") || t.contains("希") || t.contains("溪") ||
+                t.contains("夕") || t.contains("熙") || t.contains("息") || t.contains("喜"))) return true
+        if (t.length <= 6 && t.contains("小") && (t.contains("签") || t.contains("芊") || t.contains("谦"))) return true
+        return false
+    }
+
+    /**
+     * 执行期间的"打断监听"：只认唤醒词「小千小千」。
+     * 听到就把 abortFlag 立起来、掐掉正在念的话，让主循环在下一步停下来。
+     */
+    private fun startBargeIn() {
+        if (bargeJob?.isActive == true) return
+        bargeJob = scope.launch(Dispatchers.IO) {
+            abortFlag = false
+            LogBus.log("打断监听：开")
+            while (isActive) {
+                val wav = runCatching {
+                    recordUtterance(maxIdleSeconds = 4, silenceOverride = 600, firstSpeechTimeoutMs = 4_000, sensitivity = 1.4)
+                }.getOrNull()
+                if (!isActive) break
+                if (wav == null) { kotlinx.coroutines.delay(200); continue }
+                val heard = runCatching { LocalAsr.transcribe(wav) }.getOrNull()
+                if (heard.isNullOrBlank()) continue
+                LogBus.log("打断监听听到：" + heard)
+                val stopSay = heard.contains("停") || heard.contains("别动") || heard.contains("暂停")
+                if (isWakeWord(heard) || stopSay) {
+                    abortFlag = true
+                    // 直接掐掉正在跑的任务：技能里的 delay/网络请求会立刻抛 CancellationException
+                    runCatching { execJob?.cancel() }
+                    skipWakeOnce = true
+                    LogBus.log("打断：已取消当前任务")
+                    runCatching { speaker.stop() }
+                    runCatching { beep() }
+                    LogBus.log("打断：主人喊了唤醒词")
+                    break
+                }
+            }
+            LogBus.log("打断监听：关")
+        }
+    }
+
+    private fun stopBargeIn() {
+        bargeJob?.cancel()
+        bargeJob = null
+    }
+
+    /**
+     * 动手之前先复述一遍要做的事：让主人知道"它听懂了"，而不是莫名其妙被翻手机。
+     * 语音 + 聊天气泡 + 日志三处留痕。
+     */
+    private fun announce(text: String) {
+        if (text.isBlank()) return
+        ChatBus.agent("🔊 " + text)
+        LogBus.log("复述：" + text)
+        if (::speaker.isInitialized && speaker.isReady) speaker.speak(text) else toast(text)
+    }
+
+    @Volatile
+    private var lastReply: String = ""
+
+    private fun speak(text: String) {
+        if (text.isBlank()) return
+        lastReply = text
+        ChatBus.agent(text)
+        StateBus.set(StateBus.State.IDLE)
+        speaker.speak(text)
+        if (!speaker.isReady) {
+            // 这台机器没有可用中文语音引擎时，至少弹出来给主人看到
+            runCatching {
+                android.os.Handler(mainLooper).post {
+                    android.widget.Toast.makeText(
+                        applicationContext, text,
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun say(text: String) {
+        ChatBus.agent(text)
+    }
+
+    /** 点亮屏幕（后台服务不能直接唤醒，拉一个透明 Activity）。 */
+    private fun wakeScreen() {
+        runCatching {
+            startActivity(
+                Intent(this, WakeActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),
+            )
+        }
+    }
+
+    private fun hasMicPermission(): Boolean =
+        checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /** 全面体检：把每个环节的状态一口气报出来（也写进日志方便排查）。 */
+    private fun fullCheck(): String {
+        val h = HandsService.instance
+        val pm = packageManager
+        fun has(pkg: String) = try {
+            pm.getPackageInfo(pkg, 0)
+            true
+        } catch (t: Throwable) {
+            pm.getLaunchIntentForPackage(pkg) != null
+        }
+        val sb = StringBuilder()
+        sb.append(if (h != null) "无障碍正常；" else "无障碍没开；")
+        sb.append(if (hasMicPermission()) "麦克风有；" else "麦克风没权限；")
+        sb.append(if (LocalAsr.isReady) "离线识别就绪；" else "识别模型没就绪；")
+        val ttsOk = ::speaker.isInitialized && speaker.isReady
+        sb.append(if (ttsOk) "朗读正常；" else "朗读不可用；")
+        sb.append(if (apiKey().isNotBlank()) "大脑密钥有；" else "缺大脑密钥；")
+        sb.append(if (prefs().getString("zhipu_key", "").orEmpty().isNotBlank()) "视觉密钥有；" else "缺视觉密钥；")
+        sb.append("微信").append(if (has("com.tencent.mm")) "有；" else "没有；")
+        sb.append("高德").append(if (has("com.autonavi.minimap")) "有；" else "没有；")
+        sb.append("WPS").append(if (has("cn.wps.moffice_eng.xiaomi.lite")) "有。" else "没有。")
+        sb.append("当前界面：").append(h?.currentPackage() ?: "未知")
+        return sb.toString()
+    }
+
+    /** 语音自检：把当前能力用一句话报给主人。 */
+    private fun selfCheck(): String {
+        val h = HandsService.instance
+        val pm = packageManager
+        fun installed(pkg: String) = pm.getLaunchIntentForPackage(pkg) != null
+        val sb = StringBuilder()
+        sb.append(if (h != null) "无障碍正常。" else "无障碍还没开，我动不了手机。")
+        sb.append(if (hasMicPermission()) "麦克风正常。" else "麦克风权限没给。")
+        sb.append(if (LocalAsr.isReady) "本地识别就绪。" else "识别模型还在加载。")
+        sb.append(if (apiKey().isNotBlank()) "大脑密钥已配置。" else "缺大脑密钥。")
+        sb.append("微信").append(if (installed("com.tencent.mm")) "有，" else "没有，")
+        sb.append("高德").append(if (installed("com.autonavi.minimap")) "有，" else "没有，")
+        sb.append("WPS").append(if (installed("cn.wps.moffice_eng.xiaomi.lite")) "有。" else "没有。")
+        return sb.toString()
+    }
+
+    private fun prefs() = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
+
+    private fun apiKey(): String = prefs().getString("deepseek_key", "").orEmpty()
+
+    private fun speakerEnabled(): Boolean = prefs().getBoolean("speaker_enabled", true)
+
+    private fun endSilenceMs(): Long = (prefs().getFloat("end_silence_sec", 2.5f) * 1000).toLong()
+
     private fun beep(ack: Boolean = true) {
         if (!speakerEnabled()) return
         runCatching {
             val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
             tone.startTone(if (ack) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK, 150)
-            scope.launch {
-                delay(400)
-                runCatching { tone.release() }
+            scope.launch { delay(400); runCatching { tone.release() } }
+        }
+    }
+
+    /**
+     * 收音：16 kHz 单声道。能量检测到人声后开始收集，静音约 [silenceOverride] 毫秒视为说完。
+     */
+    private var overlay: android.view.View? = null
+    private var overlayManager: android.view.WindowManager? = null
+
+    private fun showListeningOverlay() {
+        if (!android.provider.Settings.canDrawOverlays(this)) return
+        stopListeningOverlay()
+        val wm = getSystemService(android.view.WindowManager::class.java) ?: return
+        val tv = android.widget.TextView(this).apply {
+            text = "🎙 正在听…"
+            setTextColor(android.graphics.Color.WHITE)
+            textSize = 16f
+            setPadding(56, 30, 56, 30)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 60f
+                setColor(0xF20F1419.toInt())
+                setStroke(3, 0xFFE2C996.toInt())
+            }
+        }
+        val lp = android.view.WindowManager.LayoutParams(
+            android.view.WindowManager.LayoutParams.WRAP_CONTENT,
+            android.view.WindowManager.LayoutParams.WRAP_CONTENT,
+            android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            android.graphics.PixelFormat.TRANSLUCENT,
+        )
+        lp.gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
+        lp.y = 300
+        runCatching { wm.addView(tv, lp); overlay = tv; overlayManager = wm }
+            .onFailure { LogBus.log("悬浮提示失败：" + it.message) }
+    }
+
+    private fun stopListeningOverlay() {
+        runCatching { overlayManager?.removeView(overlay) }
+        overlay = null
+        overlayManager = null
+    }
+    private var listenToastJob: kotlinx.coroutines.Job? = null
+
+    /** 倾听期间持续显示「正在听」，直到录音结束（以前只有一闪而过的 Toast）。 */
+    private fun startListeningIndicator() {
+        stopListeningIndicator()
+        showListeningOverlay()
+        listenToastJob = scope.launch {
+            while (isActive) {
+                toast("🎙 正在听…（停 3 秒结束）")
+                delay(1_800)
             }
         }
     }
 
-    private fun speakerEnabled(): Boolean =
-        getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
-            .getBoolean("speaker_enabled", true)
+    private fun stopListeningIndicator() {
+        stopListeningOverlay()
+        listenToastJob?.cancel()
+        listenToastJob = null
+    }
 
-    /** 说完判定静音时长（毫秒），设置里可调，默认 3 秒。 */
-    private fun endSilenceMs(): Long =
-        (getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
-            .getFloat("end_silence_sec", 3.0f) * 1000).toLong()
-
-    /**
-     * 收音：16 kHz 单声道。能量检测到人声后开始收集；
-     * 静音约 2.5 秒视为说完（按声音停顿决定，不按固定时长）。
-     * [partial] = true 时每 1.5 秒把已录内容做一次流式识别，写入 StateBus.partialText。
-     */
-    private suspend fun recordUtterance(maxIdleSeconds: Int, partial: Boolean = false): ByteArray? =
-        withContext(Dispatchers.IO) {
-            val rate = 16_000
-            val minBuf = AudioRecord.getMinBufferSize(
-                rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-            )
-            val rec = AudioRecord(
-                MediaRecorder.AudioSource.MIC, rate,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                (minBuf * 2).coerceAtLeast(4096),
-            )
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                runCatching { rec.release() }
-                return@withContext null
-            }
-            val out = ByteArrayOutputStream()
-            val buf = ShortArray(1600) // 100 ms
-            var speechSeen = false
-            var lastSpeechAt = System.currentTimeMillis()
-            val startAt = System.currentTimeMillis()
-            var noiseFloor = 300.0
-            var lastPartialAt = 0L
-            val partialBusy = java.util.concurrent.atomic.AtomicBoolean(false)
-            try {
-                rec.startRecording()
-                while (System.currentTimeMillis() - startAt < maxIdleSeconds * 1000L) {
-                    if (abortFlag) break
-                    val n = rec.read(buf, 0, buf.size)
-                    if (n <= 0) continue
-                    var sum = 0.0
+    private suspend fun recordUtterance(
+        maxIdleSeconds: Int,
+        partial: Boolean = false,
+        silenceOverride: Long? = null,
+        firstSpeechTimeoutMs: Long = 8_000,
+        sensitivity: Double = 2.5,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val rate = 16_000
+        val minBuf = AudioRecord.getMinBufferSize(
+            rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+        )
+        val rec = AudioRecord(
+            MediaRecorder.AudioSource.MIC, rate,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+            (minBuf * 2).coerceAtLeast(4096),
+        )
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { rec.release() }
+            return@withContext null
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ShortArray(1600)
+        var speechSeen = false
+        var lastSpeechAt = System.currentTimeMillis()
+        val startAt = System.currentTimeMillis()
+        var noiseFloor = 300.0
+        var peakRms = 0.0
+        var lastPartialAt = 0L
+        val partialBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+        val silenceMs = silenceOverride ?: endSilenceMs()
+        try {
+            rec.startRecording()
+            var lastDataAt = System.currentTimeMillis()
+            while (System.currentTimeMillis() - startAt < maxIdleSeconds * 1000L) {
+                if (abortFlag) break
+                if (textQueue.isNotEmpty()) break
+                // 非阻塞读：以前用阻塞读，麦克风被别的应用抢走时会永远卡在这里，
+                // 表现就是"突然不理人了"。
+                val n = rec.read(buf, 0, buf.size, AudioRecord.READ_NON_BLOCKING)
+                if (n <= 0) {
+                    Thread.sleep(8)
+                    // 连续 3 秒一点数据都没有：认为录音通道坏了，直接结束这一轮
+                    if (System.currentTimeMillis() - lastDataAt > 3_000) {
+                        LogBus.log("录音通道无数据 3 秒，结束这一轮")
+                        break
+                    }
+                    continue
+                }
+                lastDataAt = System.currentTimeMillis()
+                var sum = 0.0
+                for (i in 0 until n) {
+                    val v = buf[i].toDouble()
+                    sum += v * v
+                }
+                val rms = kotlin.math.sqrt(sum / n)
+                if (rms > peakRms) peakRms = rms
+                if (!speechSeen && rms < 800) noiseFloor = noiseFloor * 0.95 + rms * 0.05
+                // 原来 threshold = 噪声*4（初始约 1200），离得稍远就听不见；改成 2.5 倍并压低下限
+                val threshold = (noiseFloor * sensitivity).coerceAtLeast(110.0)
+                val isSpeech = rms > threshold
+                if (isSpeech) {
+                    speechSeen = true
+                    lastSpeechAt = System.currentTimeMillis()
+                }
+                // 一直没人说话就别干等：超过 firstSpeechTimeoutMs 直接结束
+                if (!speechSeen && System.currentTimeMillis() - startAt > firstSpeechTimeoutMs) break
+                if (speechSeen) {
                     for (i in 0 until n) {
-                        val v = buf[i].toDouble()
-                        sum += v * v
+                        val s = buf[i].toInt()
+                        out.write(s and 0xFF)
+                        out.write((s shr 8) and 0xFF)
                     }
-                    val rms = kotlin.math.sqrt(sum / n)
-                    // 自适应噪声底：只在不说话的低电平帧更新，躺着远距离轻声也能触发
-                    if (!speechSeen && rms < 800) {
-                        noiseFloor = noiseFloor * 0.95 + rms * 0.05
-                    }
-                    val threshold = (noiseFloor * 4).coerceAtLeast(150.0)
-                    val isSpeech = rms > threshold
-                    if (isSpeech) {
-                        speechSeen = true
-                        lastSpeechAt = System.currentTimeMillis()
-                    }
-                    if (speechSeen) {
-                        for (i in 0 until n) {
-                            val s = buf[i].toInt()
-                            out.write(s and 0xFF)
-                            out.write((s shr 8) and 0xFF)
-                        }
-                        // 流式识别：每 1.5 秒把已录内容解一遍，边说边出字
-                        if (partial && System.currentTimeMillis() - lastPartialAt > 1_500 &&
-                            partialBusy.compareAndSet(false, true)
-                        ) {
-                            lastPartialAt = System.currentTimeMillis()
-                            val snapshot = out.toByteArray()
-                            scope.launch(Dispatchers.Default) {
-                                try {
-                                    val t = LocalAsr.transcribe(wav(snapshot))
-                                    if (!t.isNullOrBlank()) StateBus.partialText = t
-                                } finally {
-                                    partialBusy.set(false)
-                                }
+                    if (partial && System.currentTimeMillis() - lastPartialAt > 600 &&
+                        partialBusy.compareAndSet(false, true)
+                    ) {
+                        lastPartialAt = System.currentTimeMillis()
+                        // 只取最近 8 秒：整段重识别太慢，滚动窗口才像"边说边出字"
+                        val snapshot = out.toByteArray()
+                        val windowBytes = 8 * 16_000 * 2
+                        val from = (snapshot.size - windowBytes).coerceAtLeast(0)
+                        val window = snapshot.copyOfRange(from, snapshot.size)
+                        scope.launch(Dispatchers.Default) {
+                            try {
+                                val t = LocalAsr.transcribe(wav(window))
+                                if (!t.isNullOrBlank()) StateBus.partialText = t
+                            } finally {
+                                partialBusy.set(false)
                             }
                         }
-                        // 说完了：静音超时（设置里可调，默认 3 秒）才算结束；单句最长 60 秒
-                        if (!isSpeech && System.currentTimeMillis() - lastSpeechAt > endSilenceMs()) break
-                        if (System.currentTimeMillis() - startAt > 60_000) break
                     }
+                    if (!isSpeech && System.currentTimeMillis() - lastSpeechAt > silenceMs) break
+                    if (System.currentTimeMillis() - startAt > 60_000) break
                 }
-            } catch (e: Exception) {
-                return@withContext null
-            } finally {
-                runCatching { rec.stop() }
-                rec.release()
             }
-            val pcm = out.toByteArray()
-            if (!speechSeen || pcm.size < 16000) return@withContext null // 至少 0.5 秒
-            wav(pcm)
+        } catch (e: Exception) {
+            return@withContext null
+        } finally {
+            runCatching { rec.stop() }
+            rec.release()
         }
+        val pcm = out.toByteArray()
+        LogBus.log("录音电平 peak=" + peakRms.toInt() + " 语音=" + speechSeen + " 长度=" + (pcm.size / 32000.0) + "s")
+        if (!speechSeen || pcm.size < 16000) return@withContext null
+        wav(pcm)
+    }
+
+    /** 取本机 IPv4（调试用，写进日志方便定位）。 */
+    private fun localIp(): String {
+        return try {
+            java.net.NetworkInterface.getNetworkInterfaces().toList()
+                .flatMap { it.inetAddresses.toList() }
+                .firstOrNull { !it.isLoopbackAddress && it is java.net.Inet4Address }
+                ?.hostAddress ?: "未知"
+        } catch (t: Throwable) {
+            "未知"
+        }
+    }
 
     private fun wav(pcm: ByteArray): ByteArray {
         val rate = 16_000
-        val channels = 1
-        val bits = 16
-        val byteRate = rate * channels * bits / 8
-        val header = java.nio.ByteBuffer.allocate(44)
-            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val byteRate = rate * 2
+        val header = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         header.put("RIFF".toByteArray(Charsets.US_ASCII))
         header.putInt(36 + pcm.size)
         header.put("WAVE".toByteArray(Charsets.US_ASCII))
         header.put("fmt ".toByteArray(Charsets.US_ASCII))
         header.putInt(16)
-        header.putShort(1) // PCM
-        header.putShort(channels.toShort())
+        header.putShort(1)
+        header.putShort(1)
         header.putInt(rate)
         header.putInt(byteRate)
-        header.putShort((channels * bits / 8).toShort())
-        header.putShort(bits.toShort())
+        header.putShort(2)
+        header.putShort(16)
         header.put("data".toByteArray(Charsets.US_ASCII))
         header.putInt(pcm.size)
-        return header.array() + pcm
+        val out = ByteArrayOutputStream()
+        out.write(header.array())
+        out.write(pcm)
+        return out.toByteArray()
     }
 
     private fun updateNotification() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        runCatching { nm.notify(NOTIFICATION_ID, build()) }
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, build())
+        }
     }
 
     private fun build(): Notification {
@@ -550,13 +1245,13 @@ class AgentService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val stateText = when (LocalAsr.state) {
-            "ready" -> "说「小助手」唤醒"
+            "ready" -> "说「小悉」唤醒"
             "failed" -> "识别模型加载失败：" + (LocalAsr.lastError ?: "未知")
             else -> "识别模型加载中，请稍候"
         }
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("语音管家")
+            .setContentTitle("悉 · 语音管家")
             .setContentText(stateText)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "停止", stop).build())
@@ -567,11 +1262,9 @@ class AgentService : Service() {
         private const val CHANNEL = "voice_agent"
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP = "io.github.jakeranch.voiceagent.STOP"
-
-        val WAKE_WORDS = listOf("小助手", "小管家", "管家")
-
-        /** 多步任务最大步数（超过则先停下来）。 */
         private const val MAX_STEPS = 20
+
+        val WAKE_WORDS = listOf("小悉小悉", "小心小溪", "小西小西", "小希小希", "小溪小溪", "小悉")
 
         @Volatile
         var isRunning: Boolean = false
@@ -580,16 +1273,14 @@ class AgentService : Service() {
         var lastStartError: String? = null
 
         @Volatile
-        private var abortFlag = false
+        var abortRequested: Boolean = false
 
-        /** 主界面"✋终止"按钮：强行打断当前操作，回到待机。 */
         fun abort() {
-            abortFlag = true
+            abortRequested = true
         }
 
         private val textQueue = ConcurrentLinkedQueue<String>()
 
-        /** 键盘模式提交文本指令（不用唤醒）。 */
         fun submitText(text: String) {
             if (text.isBlank()) return
             ChatBus.user(text)

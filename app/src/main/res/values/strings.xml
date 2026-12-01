@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">语音管家</string>
-    <string name="hands_desc">语音管家用它来点击、输入和滑动屏幕，代替手指操作手机。</string>
+    <string name="app_name">小千</string>
+    <string name="hands_desc">小千用它来点击、输入、发送和滑动屏幕，代替双手操作手机。</string>
 </resources>

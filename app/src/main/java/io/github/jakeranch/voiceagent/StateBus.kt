@@ -18,6 +18,26 @@ object StateBus {
     @Volatile
     var partialText: String = ""
 
+    /** 最近一次听清的整句（显示在输入框里，主人可以接着说「发送」）。 */
+    @Volatile
+    var lastHeard: String = ""
+
+    /** 是否有内容已经填好、等着主人说「发送」。 */
+    @Volatile
+    var pendingSend: Boolean = false
+
+    /** 撤回：把某句话放回输入框（主界面监听 undoSeq 变化）。 */
+    @Volatile
+    var undoText: String = ""
+
+    @Volatile
+    var undoSeq: Int = 0
+
+    fun requestUndo(text: String) {
+        undoText = text
+        undoSeq++
+    }
+
     fun set(s: State) {
         current = s
     }

@@ -1,0 +1,514 @@
+package io.github.jakeranch.voiceagent
+
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.delay
+
+/**
+ * 固定套路技能：微信发消息 / 微信发文件 / 打车 / 地铁查询。
+ * 走无障碍控件而不是让大模型瞎猜坐标，成功率高、速度快；
+ * 任何一步失败都返回原因字符串，由 AgentService 决定是否退回大模型流程。
+ */
+object Skills {
+
+    private fun hands(): HandsService? = HandsService.instance
+
+    /** 在当前屏幕点“搜索”入口（微信首页 / 通讯录）。 */
+    private fun tapSearch(h: HandsService): Boolean {
+        if (h.tapById("search")) return true
+        if (h.tapByText("搜索")) return true
+        // 顶部右侧放大镜（无文字时按坐标兜底）
+        return h.tapByFraction(0.90f, 0.06f)
+    }
+
+    /**
+     * 打开微信并进入与某人的聊天窗口。
+     * 成功返回 null，失败返回原因。
+     */
+    suspend fun openWeChatChat(contact: String): String? {
+        val h = hands() ?: return "无障碍服务没开"
+        if (h.currentPackage() != "com.tencent.mm") {
+            h.openApp("微信")?.let { return "打不开微信：${it}" }
+            delay(2500)
+        }
+        if (h.currentPackage() != "com.tencent.mm") return "微信没到前台"
+        // 已经在某个聊天里（底部有输入框且标题含联系人）
+        if (h.findInputBox() != null && h.hasText(contact)) return null
+        // 回到微信首页
+        repeat(3) {
+            if (h.hasText("微信") && h.hasText("通讯录")) return@repeat
+            h.back(); delay(600)
+        }
+        if (!tapSearch(h)) return "找不到微信搜索入口"
+        delay(1200)
+        if (h.findInputBox() == null) {
+            // 有的版本要先点搜索框
+            h.tapByFraction(0.4f, 0.09f); delay(600)
+        }
+        if (h.findInputBox() == null) return "搜索框没出现"
+        if (!h.typeText(contact)) return "搜不到输入框"
+        delay(1600)
+        // 搜索结果里的联系人
+        if (!h.tapByText(contact)) {
+            // 再点一次搜索结果第一行
+            if (!h.tapByFraction(0.5f, 0.22f)) return "没搜到联系人：${contact}"
+        }
+        delay(2200)
+        if (h.findInputBox() == null) return "没进到聊天界面"
+        return null
+    }
+
+    /** 给某人发一条消息（send=true 时自动点发送）。 */
+    suspend fun wechatSendMessage(contact: String, message: String, send: Boolean): String? {
+        val h = hands() ?: return "无障碍服务没开"
+        val err = openWeChatChat(contact)
+        if (err != null) return err
+        if (!h.typeText(message)) return "消息输不进去"
+        delay(700)
+        if (!send) return null
+        if (!h.pressSend()) return "找不到发送按钮"
+        delay(1200)
+        val probe = message.take(4)
+        return if (probe.isNotEmpty() && h.hasText(probe)) null else "消息好像没发出去"
+    }
+
+    /** 把手机里的一个文件发给某人：聊天框“+”→ 文件 → 选文件 → 发送。 */
+    suspend fun wechatSendFile(contact: String, fileName: String): String? {
+        val h = hands() ?: return "无障碍服务没开"
+        val err = openWeChatChat(contact)
+        if (err != null) return err
+        // 打开“+”面板
+        var opened = h.tapById("plus")
+        if (!opened) opened = h.tapByText("更多功能")
+        if (!opened) opened = h.tapByFraction(0.955f, 0.115f) // 右上角 +
+        delay(1200)
+        if (!h.tapByText("文件")) {
+            if (!h.tapByTextContains("文件")) return "聊天面板里找不到“文件”"
+        }
+        delay(2500)
+        // 现在应该是系统文件选择器 / 微信文件选择器
+        if (h.hasText(fileName)) {
+            h.tapByText(fileName)
+        } else {
+            // 用选择器搜索
+            if (h.tapById("search") || h.tapByText("搜索")) {
+                delay(800)
+                if (h.findInputBox() != null) {
+                    h.typeText(fileName)
+                    delay(1500)
+                }
+            }
+            if (!h.tapByText(fileName) && !h.tapByTextContains("1129") && !h.tapByTextContains(fileName.take(4))) {
+                return "文件选择器里找不到「${fileName}」"
+            }
+        }
+        delay(1800)
+        // 微信会弹“发送”确认
+        if (h.findInputBox() == null) {
+            if (!h.pressSend() && !h.tapByText("发送")) return "文件没发出去（找不到发送）"
+        }
+        delay(1500)
+        return null
+    }
+
+    /** 视觉版：把微信拉到前台并进入和某人的聊天。 */
+    private suspend fun openChatVision(key: String, h: HandsService, contact: String): Boolean {
+        if (h.currentPackage() != "com.tencent.mm") {
+            h.openApp("微信")
+            delay(3_000)
+        }
+        h.resetWeChat()
+        delay(1_500)
+        // 兜底：resetWeChat 之后必须真的在微信里，否则后面会把别的 App 当成微信（曾把短信当成聊天）
+        if (h.currentPackage() != "com.tencent.mm") {
+            LogBus.log("resetWeChat 后不在微信，强制重开：" + h.currentPackage())
+            h.openApp("微信")
+            delay(3_000)
+            if (h.currentPackage() != "com.tencent.mm") {
+                LogBus.log("打不开微信，放弃这次操作")
+                return false
+            }
+        }
+        var backTries = 0
+        while (backTries < 4) {
+            val home = Vision.decide(key, h, "判断当前是不是微信的主界面（底部有 微信/通讯录/发现/我 四个标签）", "")
+            if (home?.optString("action") == "done") break
+            LogBus.log("不在微信主界面，返回一次（" + (backTries + 1) + "）")
+            h.back()
+            backTries++
+            delay(1_300)
+        }
+        delay(600)
+        var ctx = ""
+        for (i in 0 until 3) {
+            if (aborted()) return false
+            val obj = Vision.decide(key, h, "在微信里找到并点开和“" + contact + "”的聊天", ctx) ?: break
+            if (obj.optString("action") == "done") return true
+            val cell = obj.optString("cell")
+            if (cell.isBlank()) break
+            val pos = Vision.parseCell(cell) ?: break
+            h.tapByFraction(pos.first, pos.second)
+            ctx += "点了" + cell + "；"
+            delay(2_000)
+            if (h.currentPackage() != "com.tencent.mm") {
+                LogBus.log("点完跑出微信了（" + h.currentPackage() + "），退回")
+                h.back()
+                delay(1_200)
+                continue
+            }
+            val chk = Vision.decide(key, h, "判断现在是不是在聊天窗口里（底部有输入框和发送按钮；如果显示的是资料页、朋友圈或通讯录就算不是）", ctx)
+            if (chk?.optString("action") == "done") return true
+        }
+        return false
+    }
+
+    private fun visionKey(h: HandsService): String =
+        h.getSharedPreferences(MainActivity.PREFS, 0).getString("zhipu_key", "").orEmpty()
+
+    /**
+     * 微信发消息（视觉版）：找聊天 → 点输入框 → 打字（控件树/无障碍输入/长按粘贴三路）→ 发送。
+     */
+    suspend fun wechatSendVision(contact: String, message: String, send: Boolean): String? {
+        val h = hands() ?: return "无障碍没开"
+        val key = visionKey(h)
+        if (key.isBlank()) return "没有视觉模型密钥"
+        if (!openChatVision(key, h, contact)) return "没能打开和" + contact + "的聊天"
+        delay(800)
+        if (h.currentPackage() != "com.tencent.mm") return "不在微信里，停止发送"
+        // 点输入框（键盘未弹出时输入行在 0.94）
+        h.tapByFraction(0.38f, 0.940f)
+        delay(1_600)
+        // 长按前再确认一次：不在微信就绝不长按，否则长按会落到桌面上触发「编辑/卸载」弹窗
+        if (h.currentPackage() != "com.tencent.mm") {
+            LogBus.log("微信发送：输入前跑出了微信（" + h.currentPackage() + "），中止")
+            return "聊天窗口没打开，我停手了"
+        }
+        // 剪贴板 + 长按 → 全选 → 粘贴（键盘弹出后输入行在 0.55）
+        var typed = h.typeText(message) || h.typeWithoutNode(message)
+        if (!typed) typed = h.pasteViaMenu(message, 0.38f, 0.550f)
+        if (!typed) typed = h.pasteViaMenu(message, 0.38f, 0.930f)
+        if (!typed) {
+            h.back()
+            delay(800)
+            h.tapByFraction(0.38f, 0.940f)
+            delay(1_200)
+            typed = h.pasteViaMenu(message, 0.38f, 0.550f) || h.pasteViaMenu(message, 0.38f, 0.930f)
+        }
+        LogBus.log("微信输入：" + typed)
+        if (!typed) return "消息没能输入到微信"
+        delay(900)
+        if (!send) return null
+        var sent = h.sendViaIme()
+        delay(800)
+        if (!sent) {
+            h.tapByFraction(0.915f, 0.548f)
+            delay(1_200)
+        }
+        return null
+    }
+
+    /**
+     * 微信发文件（视觉版）：聊天 → 「+」→「文件」→ 选择器里按名字点 → 发送。
+     */
+    suspend fun wechatSendFileVision(contact: String, fileName: String): String? {
+        val h = hands() ?: return "无障碍没开"
+        val key = visionKey(h)
+        if (key.isBlank()) return "没有视觉模型密钥"
+        if (!openChatVision(key, h, contact)) return "没能打开和" + contact + "的聊天"
+        delay(800)
+        h.tapByFraction(0.5f, 0.5f)
+        delay(600)
+        // 右下角「+」：没弹出面板就再点一次，绝不在别的界面乱找「文件」
+        var panel = false
+        for (t in 0 until 2) {
+            h.tapByFraction(0.925f, 0.945f)
+            delay(1_500)
+            val jpeg = h.screenshotJpeg(1080, 70) ?: ByteArray(0)
+            val ans = Vision.ask(
+                key, jpeg,
+                "这是微信聊天页。右下角的附件面板（有 图片、文件、位置 等圆图标）打开了吗？只回答 是 或 否。",
+            )?.trim().orEmpty()
+            LogBus.log("微信发文件：附件面板=" + ans)
+            if (ans.contains("是")) { panel = true; break }
+            h.back()
+            delay(1_000)
+        }
+        if (!panel) return "微信附件面板没打开"
+        val located = if (h.tapByText("文件")) null else Vision.locate(key, h, "在微信附件面板里点击『文件』", "")
+        if (located != null) h.tapByFraction(located.first, located.second)
+        delay(2_500)
+        if (h.currentPackage() != "com.tencent.mm" && !h.currentPackage().contains("documentsui")) {
+            LogBus.log("微信发文件：点完文件跑到了 " + h.currentPackage())
+        }
+        delay(2_500)
+        if (!h.tapByText(fileName) && !h.tapByTextContains(fileName.take(6))) {
+            if (h.tapById("search") || h.tapByText("搜索")) {
+                delay(800)
+                h.typeText(fileName)
+                delay(1_500)
+            }
+            if (!h.tapByText(fileName) && !h.tapByTextContains(fileName.take(6))) {
+                return "文件选择器里找不到「" + fileName + "」"
+            }
+        }
+        delay(2_000)
+        if (!h.pressSend()) h.tapByText("发送")
+        delay(1_500)
+        return null
+    }
+
+    /**
+     * 打车（高德）：打开到目的地的路线页 → 点「打车」→ 停在叫车前，把预估价格/时间读给主人。
+     * 绝不代替主人点「呼叫」。
+     */
+    suspend fun taxiPreview(destName: String): String? {
+        val h = hands() ?: return "无障碍服务没开"
+        val known = Place.lookup(destName)
+        val uri = StringBuilder("androidamap://route/plan/?sourceApplication=voiceagent&dev=0&t=0")
+        uri.append("&sname=").append(java.net.URLEncoder.encode("我的位置", "UTF-8"))
+        if (known != null) {
+            uri.append("&dlat=").append(known.first).append("&dlon=").append(known.second)
+        }
+        uri.append("&dname=").append(java.net.URLEncoder.encode(destName, "UTF-8"))
+        if (!h.openUri(uri.toString())) return "高德没打开"
+        delay(4_500)
+        if (aborted()) return "已停止"
+        val key = visionKey(h)
+        // 先试缓存路线（省一次视觉推理）；没有缓存就点已知位置（实测 0.358,0.149 命中「打车」标签）
+        if (replayRoute("amap_taxi_tab")) {
+            LogBus.log("打车：走缓存路线，跳过视觉")
+        } else {
+            h.tapByFraction(0.358f, 0.149f)
+            LogBus.log("点「打车」标签：0.358,0.149")
+            delay(3_000)
+            val bmp = h.screenshotBitmap(1080)
+            if (bmp != null) {
+                Routes.save(
+                    h, "amap_taxi_tab",
+                    listOf(Routes.Step(0.358f, 0.149f, 4_500, Routes.patch(bmp, 0.358f, 0.149f), "打车标签")),
+                )
+            }
+        }
+        delay(4_000)
+        var price: String? = null
+        var mins: String? = null
+        val dump = h.dumpText()
+        price = Regex("(\\d{1,3}(?:\\.\\d+)?)\\s*元").find(dump)?.value
+        mins = Regex("(\\d{1,3})\\s*分钟").find(dump)?.value
+        if (price == null && mins == null && key.isNotBlank()) {
+            for (tryIdx in 0 until 3) {
+                delay(2_000)
+                val jpeg = h.screenshotJpeg(1080, 70) ?: continue
+                    val ans = Vision.ask(
+                    key, jpeg,
+                    "这是高德地图的打车页，底部有「立即打车」按钮。只回答底部的预估价格区间，例如「10.4-11.3元」。不要解释。",
+                )?.trim()
+                LogBus.log("视觉读打车页：" + ans)
+                if (ans.isNullOrBlank()) continue
+                price = Regex("(\\d{1,3}(?:\\.\\d+)?)\\s*[-~到]\\s*(\\d{1,3}(?:\\.\\d+)?)\\s*元").find(ans)?.value
+                    ?: Regex("(\\d{1,3}(?:\\.\\d+)?)\\s*元").find(ans)?.value
+                mins = Regex("(\\d{1,3})\\s*分钟").find(ans)?.value
+                if (price != null || mins != null) break
+            }
+        }
+        LogBus.log("打车页读数：价格=" + (price ?: "-") + " 时间=" + (mins ?: "-"))
+        val sb = StringBuilder("已经到高德打车的页面了")
+        if (mins != null) sb.append("，预计").append(mins)
+        if (price != null) sb.append("，约").append(price)
+        sb.append("。你确认后自己点「呼叫」，我不替你下单。")
+        return sb.toString()
+    }
+
+    /** 把「1小时12分」「72分钟」「1时12分」这类文字解析成分钟数。 */
+    private fun parseDuration(text: String?): Int? {
+        if (text.isNullOrBlank()) return null
+        val t = text.replace(" ", "")
+        Regex("(\\d{1,2})\\s*(?:小时|时|h)\\s*(\\d{1,2})?").find(t)?.let {
+            val h = it.groupValues[1].toIntOrNull() ?: return@let
+            val m = it.groupValues[2].toIntOrNull() ?: 0
+            val total = h * 60 + m
+            if (total in 1..600) return total
+        }
+        Regex("(\\d{1,3})\\s*(?:分钟|分|min)").find(t)?.let {
+            val m = it.groupValues[1].toIntOrNull()
+            if (m != null && m in 1..600) return m
+        }
+        Regex("^(\\d{1,3})$").find(t)?.let {
+            val m = it.groupValues[1].toIntOrNull()
+            if (m != null && m in 1..600) return m
+        }
+        return null
+    }
+
+
+    /** 被打断（主人喊了唤醒词）时，技能要及时收手。 */
+    private fun aborted(): Boolean {
+        if (AgentService.abortRequested) {
+            LogBus.log("技能被打断，提前收手")
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 回放缓存的点击路线：逐步比对目标小图（灰度差 < 阈值才算"还在"），
+     * 任一步对不上就整体放弃，交给视觉模型重来。
+     */
+    suspend fun replayRoute(id: String): Boolean {
+        val h = hands() ?: return false
+        val steps = Routes.load(h, id) ?: return false
+        for ((idx, st) in steps.withIndex()) {
+            delay(st.delayMs)
+            val bmp = h.screenshotBitmap(1080) ?: return false
+            val m = Routes.match(bmp, st.patch, st.fx, st.fy) ?: return false
+            LogBus.log("回放 " + id + " 第" + (idx + 1) + "步 差值=" + String.format("%.1f", m.first))
+            if (m.first > 14f) return false
+            // 只把比对当"界面还在不在"的闸门；点击用记录时的坐标，避免比对漂移点错
+            h.tapByFraction(st.fx, st.fy)
+        }
+        LogBus.log("回放成功：" + id)
+        return true
+    }
+
+    /** 用视觉定位并点击，成功返回 true。 */
+    private fun visionTap(key: String, h: HandsService, goal: String): Boolean {
+        val pos = Vision.locate(key, h, goal, "") ?: return false
+        h.tapByFraction(pos.first, pos.second)
+        LogBus.log("视觉点击：" + goal + " -> " + pos.first + "," + pos.second)
+        return true
+    }
+
+    /**
+     * 微信「我 → 服务 → 打车」这条路：走到叫车前就停，把价格/时间读出来，绝不点「呼叫」。
+     */
+    suspend fun wechatTaxiPreview(dest: String): String? {
+        val h = hands() ?: return "无障碍没开"
+        val key = visionKey(h)
+        if (h.currentPackage() != "com.tencent.mm") {
+            h.openApp("微信")
+            delay(3_000)
+        }
+        h.resetWeChat()
+        delay(2_000)
+        if (h.currentPackage() != "com.tencent.mm") return "打不开微信"
+        LogBus.log("微信打车：我 → 服务 → 滴滴出行")
+        h.tapByFraction(0.925f, 0.965f)   // 我
+        delay(2_500)
+        h.tapByFraction(0.200f, 0.290f)   // 服务
+        delay(3_000)
+        h.tapByFraction(0.615f, 0.848f)   // 滴滴出行
+        delay(9_000)
+        // 首次打开会有「免责声明 / 定位权限」弹窗，之后不再出现
+        val prefs = h.getSharedPreferences(MainActivity.PREFS, 0)
+        if (!prefs.getBoolean("didi_dialogs_done", false)) {
+            h.tapByFraction(0.500f, 0.615f)   // 我知道了
+            delay(1_500)
+            h.tapByFraction(0.320f, 0.845f)   // 拒绝定位（不影响手动输目的地）
+            delay(2_500)
+            prefs.edit().putBoolean("didi_dialogs_done", true).apply()
+            LogBus.log("微信打车：已处理首次弹窗")
+        }
+        if (h.currentPackage() != "com.tencent.mm") return "滴滴小程序没打开"
+        LogBus.log("微信打车：填目的地 " + dest)
+        LogBus.log("微信打车：填目的地 " + dest)
+        // 视觉定位「您想去哪里」，避免点到代驾/顺风车图标
+        var tappedInput = false
+        if (key.isNotBlank()) {
+            val p = Vision.locate(key, h, "点击滴滴打车首页上的「您想去哪里」输入框（不要点代驾、顺风车等图标）", "")
+            if (p != null && p.second < 0.60f) {
+                h.tapByFraction(p.first, p.second)
+                tappedInput = true
+                LogBus.log("微信打车：视觉点输入框 " + p.first + "," + p.second)
+            }
+        }
+        if (!tappedInput) {
+            h.tapByFraction(0.500f, 0.540f)
+            LogBus.log("微信打车：按比例点输入框 0.5,0.54")
+        }
+        delay(2_000)
+        delay(2_000)
+        val typed = h.typeText(dest) || h.typeWithoutNode(dest)
+        LogBus.log("微信打车：输入目的地 typed=" + typed)
+        delay(3_500)
+        if (key.isNotBlank()) {
+            val pos = Vision.locate(key, h, "在搜索结果列表里点击第一个和「" + dest + "」匹配的地点", "")
+            if (pos != null) { h.tapByFraction(pos.first, pos.second); delay(3_000) }
+        } else {
+            h.tapByFraction(0.500f, 0.300f)
+            delay(3_000)
+        }
+        var price: String? = null
+        var mins: String? = null
+        for (i in 0 until 3) {
+            delay(2_000)
+            val jpeg = h.screenshotJpeg(1080, 70) ?: continue
+            val ans = Vision.ask(
+                key, jpeg,
+                "这是微信里的滴滴打车页面。用逗号隔开回答两段：预估价格（例如 28元）和预计等待或行程时间（例如 8分钟）。只输出这两段。",
+            )?.trim()
+            LogBus.log("微信打车页读数：" + ans)
+            if (ans.isNullOrBlank()) continue
+            price = Regex("(\\d{1,3}(?:\\.\\d+)?)\\s*元").find(ans)?.value
+            mins = Regex("(\\d{1,3})\\s*分钟").find(ans)?.value
+            if (price != null || mins != null) break
+        }
+        val sb = StringBuilder("滴滴打车页已经打开了")
+        if (mins != null) sb.append("，约").append(mins)
+        if (price != null) sb.append("，").append(price)
+        sb.append("。我不点呼叫，你确认后自己按。")
+        return sb.toString()
+    }
+
+    /** 打开高德/地图查公交路线，读屏读出预计时间。 */
+    suspend fun transitMinutes(destName: String, destLat: Double?, destLon: Double?): String? {
+        val h = hands() ?: return "无障碍服务没开"
+        val known = Place.lookup(destName)
+        val lat = destLat ?: known?.first
+        val lon = destLon ?: known?.second
+        val uri = StringBuilder("androidamap://route/plan/?sourceApplication=voiceagent&dev=0&t=1")
+        uri.append("&sname=").append(java.net.URLEncoder.encode("我的位置", "UTF-8"))
+        if (lat != null && lon != null) {
+            uri.append("&dlat=").append(lat).append("&dlon=").append(lon)
+        }
+        uri.append("&dname=").append(java.net.URLEncoder.encode(destName, "UTF-8"))
+        if (!h.openUri(uri.toString())) return "地图没打开"
+        var best: Int? = null
+        var seen = ""
+        for (round in 0 until 6) {
+            if (aborted()) return "已停止"
+            delay(2_500)
+            val dump = h.dumpText()
+            val hm = Regex("(\\d{1,2})\\s*小时\\s*(\\d{1,2})\\s*分").find(dump)
+            val mins = Regex("(\\d{1,3})\\s*分钟").findAll(dump).map { it.groupValues[1].toInt() }.toList()
+            seen = "小时分=" + (hm?.value ?: "-") + " 分钟=" + mins
+            val total = hm?.let { it.groupValues[1].toInt() * 60 + it.groupValues[2].toInt() }
+                ?: mins.maxOrNull()
+            if (total != null && total > 0) { best = total; break }
+        }
+        LogBus.log("公交路线读数：" + seen)
+        var minutes = best
+        // 高德的路线卡片常常不进无障碍树，树里读不到就用截图问视觉模型
+        if (minutes == null) {
+            val key = visionKey(h)
+            if (key.isNotBlank()) {
+                for (tryIdx in 0 until 3) {
+                    delay(2_500)
+                    val jpeg = h.screenshotJpeg(1080, 70) ?: continue
+                    val ans = Vision.ask(
+                        key, jpeg,
+                        "这是高德地图的公共交通路线页。页面上最大的那个时长文字是什么？" +
+                            "原样照抄，格式像「1小时12分」或「45分钟」，只输出这几个字，不要解释、不要计算。",
+                    )?.trim()
+                    LogBus.log("视觉读时长：" + ans)
+                    val n = parseDuration(ans)
+                    if (n != null && n in 1..600) { minutes = n; break }
+                }
+            }
+        }
+        return when {
+            minutes == null -> "路线已经打开在地图上了，但时间还没刷出来，你瞟一眼地图上的分钟数"
+            minutes >= 60 -> "坐地铁大概 " + (minutes / 60) + " 小时 " + (minutes % 60) + " 分钟，路线已经在地图上了"
+            else -> "坐地铁大概 " + minutes + " 分钟，路线已经在地图上了"
+        }
+    }
+}

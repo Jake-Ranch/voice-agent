@@ -45,11 +45,13 @@ class MainActivity : Activity() {
     private lateinit var scrim: View
     private lateinit var silLabel: TextView
     private lateinit var keyInput: EditText
+    private lateinit var zhipuInput: EditText
     private lateinit var inputToggle: TextView
     private lateinit var textInput: EditText
     private lateinit var inputRow: LinearLayout
     private var keyboardMode = false
     private var lastChatCount = -1
+    private var lastHeardShown = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,14 +123,6 @@ class MainActivity : Activity() {
         top.addView(navIcon("⚙️") { openSettings() })
         main.addView(top)
 
-        // ── 流式识别实时文本（正在听：×××）──
-        liveText = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.DKGRAY)
-            setPadding(pad, pad / 2, pad, 0)
-            visibility = View.GONE
-        }
-        main.addView(liveText)
 
         // ── 设置抽屉（左侧滑出；点外面空白收起）──
         val panelWidth = (resources.displayMetrics.widthPixels * 0.8f).toInt()
@@ -154,6 +148,17 @@ class MainActivity : Activity() {
             setTextColor(Color.BLACK)
         }
         settingsPanel.addView(keyInput)
+        settingsPanel.addView(TextView(this).apply {
+            text = "智谱 GLM 视觉 Key（截图兜底用，只存本机）"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, pad, 0, 0)
+        })
+        zhipuInput = EditText(this).apply {
+            setText(getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("zhipu_key", ""))
+            setTextColor(Color.BLACK)
+        }
+        settingsPanel.addView(zhipuInput)
         settingsPanel.addView(Button(this).apply {
             text = "保存 key 并开启语音管家"
             setOnClickListener { saveAndStart() }
@@ -245,6 +250,17 @@ class MainActivity : Activity() {
         }
         main.addView(chatScroll)
 
+        // ── 底部：流式识别文本（说话时实时显示在这里）──
+        liveText = TextView(this).apply {
+            textSize = 18f
+            setTextColor(Color.BLACK)
+            setPadding(pad, pad, pad, pad)
+            setBackgroundColor(Color.WHITE)
+            visibility = View.GONE
+            setLineSpacing(0f, 1.25f)
+        }
+        main.addView(liveText)
+
         // ── 底部输入行 ──
         inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -285,6 +301,10 @@ class MainActivity : Activity() {
 
         refreshSilenceLabel()
         setContentView(root)
+        // 有 key 就自动把常驻服务拉起来，用户不需要点任何按钮
+        val savedKey = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("deepseek_key", "").orEmpty()
+        if (savedKey.isNotBlank() && !AgentService.isRunning) AgentService.start(this)
         refreshLoop()
     }
 
@@ -356,7 +376,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshLoop() {
-        handler.postDelayed({ if (!isFinishing) { refresh(); refreshLoop() } }, 800)
+        handler.postDelayed({ if (!isFinishing) { refresh(); applyUndoIfNeeded(); refreshLoop() } }, 800)
     }
 
     private fun saveAndStart() {
@@ -367,9 +387,30 @@ class MainActivity : Activity() {
             return
         }
         getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString("deepseek_key", key).apply()
+            .edit().putString("deepseek_key", key)
+            .putString("zhipu_key", zhipuInput.text.toString().trim())
+            .apply()
         AgentService.start(this)
         refresh()
+    }
+
+    private var lastUndoSeq = 0
+
+    private fun applyUndoIfNeeded() {
+        if (StateBus.undoSeq != lastUndoSeq) {
+            lastUndoSeq = StateBus.undoSeq
+            if (StateBus.undoText.isNotEmpty()) {
+                textInput.setText(StateBus.undoText)
+                if (!keyboardMode) toggleInputMode()
+                textInput.setSelection(textInput.text.length)
+            }
+        }
+        // 说完「发送」之后，输入框不应该还留着刚发出去那句话
+        if (!StateBus.pendingSend && textInput.text.toString() == StateBus.lastHeard &&
+            textInput.text.toString().isNotEmpty() && StateBus.lastHeard.isEmpty()
+        ) {
+            textInput.setText("")
+        }
     }
 
     private fun refresh() {
@@ -386,13 +427,31 @@ class MainActivity : Activity() {
             StateBus.current == StateBus.State.LISTENING
         ) View.VISIBLE else View.GONE
 
-        // 流式识别实时文本
+        // 听清的整句落到输入框，主人可以接着说「发送」
+        if (StateBus.lastHeard.isNotBlank() && StateBus.lastHeard != lastHeardShown) {
+            lastHeardShown = StateBus.lastHeard
+            textInput.setText(StateBus.lastHeard)
+            textInput.setSelection(textInput.text.length)
+            if (!keyboardMode) toggleInputMode()
+        }
+
+        // 底部流式识别文本：说话时实时刷，停 3 秒自动结束
         val partial = StateBus.partialText
-        if (partial.isBlank()) {
-            liveText.visibility = View.GONE
-        } else {
-            liveText.visibility = View.VISIBLE
-            liveText.text = "正在听：$partial"
+        val listening = StateBus.current == StateBus.State.LISTENING
+        when {
+            partial.isNotBlank() -> {
+                liveText.visibility = View.VISIBLE
+                liveText.text = partial
+            }
+            listening -> {
+                liveText.visibility = View.VISIBLE
+                liveText.text = "🎙 正在听…（停 3 秒自动结束）"
+            }
+            StateBus.pendingSend -> {
+                liveText.visibility = View.VISIBLE
+                liveText.text = "✍️ 已填好，说「发送」就发出去"
+            }
+            else -> liveText.visibility = View.GONE
         }
 
         val speakerOn = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -437,6 +496,21 @@ class MainActivity : Activity() {
                         cornerRadius = 12 * density
                         setColor(if (isUser) Color.rgb(7, 193, 96) else Color.WHITE)
                     }
+                }
+                if (isUser) {
+                    val msgText = text
+                    val undo = TextView(this).apply {
+                        setText("↩")
+                        textSize = 15f
+                        setTextColor(Color.rgb(120, 120, 120))
+                        setPadding(0, 0, (10 * density).toInt(), 0)
+                        setOnClickListener {
+                            StateBus.requestUndo(msgText)
+                            textInput.setText(msgText)
+                            if (!keyboardMode) toggleInputMode()
+                        }
+                    }
+                    row.addView(undo)
                 }
                 row.addView(bubble)
                 chatContainer.addView(row)

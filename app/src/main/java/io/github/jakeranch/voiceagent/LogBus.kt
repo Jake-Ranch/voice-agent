@@ -15,9 +15,11 @@ object LogBus {
 
     @Synchronized
     fun log(msg: String) {
-        lines.addLast("${fmt.format(Date())} $msg")
+        val line = "${fmt.format(Date())} $msg"
+        lines.addLast(line)
         while (lines.size > 30) lines.removeFirst()
         android.util.Log.i("VoiceAgent", msg)
+        LogShip.add(line)
     }
 
     @Synchronized

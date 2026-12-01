@@ -5,3 +5,8 @@ app/src/main/assets/asr/
 .gradle/
 build/
 app/build/
+
+# bundled TTS model (182MB) excluded
+app/src/main/assets/tts2/
+*.apk
+prefs_push.xml

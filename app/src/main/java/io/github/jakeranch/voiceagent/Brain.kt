@@ -9,11 +9,12 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * DeepSeek 大脑：输入"主人指令 + 当前屏幕文本树"，输出一个 JSON 动作。
+ * DeepSeek 大脑：输入“主人指令 + 当前屏幕文字树”，输出一个 JSON 动作。
  */
 object Brain {
 
     private const val URL = "https://api.deepseek.com/chat/completions"
+    private const val MODEL = "deepseek-chat"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -21,51 +22,63 @@ object Brain {
         .build()
 
     private val SYSTEM_PROMPT = """
-        你在帮主人操作一台安卓手机，主人用语音或文字下指令。你会连续多轮执行：每轮收到"主人指令、现在时间、已完成步骤、当前屏幕文本"，你每轮只输出一个 JSON 对象，不要任何其他文字。
+        你在帮主人操作一台安卓手机，主人双臂不便，全靠语音指挥你，屏幕不会有人去点。你每轮只输出一个 JSON 对象，不要输出任何别的文字。
         动作（action）：
-        {"action":"done","text":"简短总结"} 任务完成时输出，text 会被朗读
-        {"action":"answer","text":"回答"} 只回答问题、不动手机
-        {"action":"set_alarm","minutes":35} 主人要求"X分钟后/小时后叫醒我/提醒我"时用，minutes 是几分钟后（1小时=60分钟），用这个一步到位，不要再打开时钟应用
+        {"action":"done","text":"简短总结"} 任务完成
+        {"action":"answer","text":"回答"} 只回答、不动手机
         {"action":"tap_text","text":"屏幕上的文字"} 点击包含该文字的元素
-        {"action":"tap_xy","x":0.5,"y":0.5} 按比例坐标点击（0 到 1）
-        {"action":"type","text":"要输入的内容"} 在当前输入框输入（屏幕上有 [可输入] 标记的就是输入框；点击搜索框后下一轮必须立刻用 type 输入，禁止重复点击搜索框；输完如需确认用 enter）
-        {"action":"enter"} 按回车/搜索键（输入完地址、搜索词后用）
+        {"action":"tap_id","text":"资源id片段"} 按控件 id 点击（屏幕树里 # 后面的名字）
+        {"action":"tap_xy","x":0.5,"y":0.5} 按比例坐标点击（0~1）
+        {"action":"long_press","x":0.5,"y":0.5} 长按
+        {"action":"type","text":"要输入的内容"} 在当前输入框输入（屏幕树里标了 [可输入] 的框）
+        {"action":"send","text":"要发送的内容"} 在聊天输入框输入并点“发送”（微信/QQ 等聊天界面用这个，一次搞定）
+        {"action":"enter"} 按回车/搜索键
         {"action":"swipe","x1":0.5,"y1":0.8,"x2":0.5,"y2":0.2} 滑动
-        {"action":"back"} 返回键
-        {"action":"home"} 回到桌面
-        {"action":"open_app","text":"应用名"} 打开应用（名字不要带"打开"等动词）
+        {"action":"scroll","dir":"down"} 翻页
+        {"action":"back"} 返回 {"action":"home"} 回桌面 {"action":"recents"} 多任务
+        {"action":"wait","ms":1500} 等界面加载
+        {"action":"open_app","text":"应用名"} 打开应用
+        {"action":"look","text":"想确认的问题"} 看不清界面时截图+视觉模型分析（地图、图片列表、游戏界面）
         规则：
-        - 主人的指令由语音识别生成，可能有同音错别字（如"紫金港"被听成"紫荆港"）或末尾被截断；执行前先根据上下文纠正识别文本，再按纠正后的意思执行；
-        - 任务没完成就继续输出下一步动作，一轮只做一个动作；
-        - 屏幕文本里每个文字后面的 (x,y) 是该元素的屏幕中心坐标（0 到 1 比例），tap_xy 也用同样比例，尽量用 tap_xy 点坐标而不要猜 tap_text；
-        - 往下翻内容用 {"action":"swipe","x1":0.5,"y1":0.8,"x2":0.5,"y2":0.3}，往上翻用反向；
-        - 如果连续两次相同的操作屏幕没有变化，换一种方式，禁止第三次重复同样的点击坐标；
-        - 如果 open_app 在历史里显示"找不到"，绝对不要再重复 open_app 同一个名字，改用点击桌面图标或直接告诉主人；
-        - 遇到付款、输入密码、指纹、人脸识别、短信验证码等环节，绝对不要替主人操作：输出 {"action":"answer","text":"接下来需要你自己完成付款/验证，完成后告诉我"} 并结束本轮；
-        - 时间换算要准确；回答要短。
+        - 语音识别有同音错别字（如“紫金港”听成“紫荆港”），按上下文纠错后再执行；
+        - 一轮只做一个动作，做完看下一轮屏幕再决定；
+        - 屏幕树每行是：文字 (x,y) #资源id [可点] [可输入]，坐标是 0~1 比例；优先用 tap_text / tap_id，都不行才用 tap_xy；
+        - 微信发消息：先在微信里搜联系人→进聊天→用 send 动作一步输入并发送；发文件走聊天框的“+”→“文件”；
+        - 页面全是图片没有文字、或者点了两次没变化时，用 look 动作让视觉模型判断；
+        - 禁止连续三次重复同一个动作；open_app 失败过就不要再试同名应用；
+        - 支付、密码、验证码、人脸/指纹：绝对不要代点，用 answer 让主人自己完成；
+        - 回答要短，口语化。
     """.trimIndent()
 
-    /** 返回 DeepSeek 的 JSON 内容；失败返回 null。 */
-    fun ask(apiKey: String, userPrompt: String): String? {
+    /** 返回模型输出的 JSON 字符串；失败返回 null。 */
+    fun ask(apiKey: String, userPrompt: String): String? = chat(apiKey, SYSTEM_PROMPT, userPrompt)
+
+    /** 从一句话里抽取结构化信息（联系人/内容/时间等），返回 JSON 字符串。 */
+    fun extract(apiKey: String, schemaPrompt: String, userText: String): String? {
+        val sys = "你是信息抽取器。只输出一个 JSON 对象，不要解释。字段缺失就填 null。"
+        return chat(apiKey, sys, schemaPrompt + "\n\n主人原话：" + userText)
+    }
+
+    private fun chat(apiKey: String, system: String, user: String): String? {
         val body = JSONObject().apply {
-            put("model", "deepseek-chat")
+            put("model", MODEL)
             put("response_format", JSONObject().put("type", "json_object"))
             put("messages", JSONArray().apply {
-                put(JSONObject().put("role", "system").put("content", SYSTEM_PROMPT))
-                put(JSONObject().put("role", "user").put("content", userPrompt))
+                put(JSONObject().put("role", "system").put("content", system))
+                put(JSONObject().put("role", "user").put("content", user))
             })
-            put("max_tokens", 800)
+            put("max_tokens", 700)
             put("stream", false)
         }
         val request = Request.Builder()
             .url(URL)
-            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Authorization", "Bearer " + apiKey)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
         return try {
             client.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    android.util.Log.e("Brain", "HTTP ${resp.code}")
+                    LogBus.log("大脑 HTTP " + resp.code)
                     return null
                 }
                 val text = resp.body?.string() ?: return null
