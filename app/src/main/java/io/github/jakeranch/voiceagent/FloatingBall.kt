@@ -8,8 +8,9 @@ import android.os.Build
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
-import android.widget.TextView
+import android.widget.ImageView
 import kotlin.math.abs
 
 /**
@@ -20,7 +21,7 @@ class FloatingBall(private val ctx: Context, private val onTap: () -> Unit) {
 
     private val wm: WindowManager? =
         ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-    private var root: TextView? = null
+    private var root: android.view.View? = null
     private var lp: WindowManager.LayoutParams? = null
 
     fun isShowing(): Boolean = root != null
@@ -36,17 +37,19 @@ class FloatingBall(private val ctx: Context, private val onTap: () -> Unit) {
             return
         }
         val d = ctx.resources.displayMetrics.density
-        val size = (58 * d).toInt()
-        val view = TextView(ctx).apply {
-            text = "悉"
-            setTextColor(Color.WHITE)
-            textSize = 22f
-            gravity = Gravity.CENTER
+        val size = (56 * d).toInt()
+        // 用 App 图标，不再写大字
+        val view = ImageView(ctx).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            scaleType = ImageView.ScaleType.CENTER_CROP
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(0xE62E7D32.toInt())
-                setStroke((2 * d).toInt(), 0x99FFFFFF.toInt())
+                setColor(Color.WHITE)
+                setStroke((1.5 * d).toInt(), 0x66FFFFFF.toInt())
             }
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BACKGROUND
+            alpha = 0.94f
         }
         val params = WindowManager.LayoutParams(
             size,
