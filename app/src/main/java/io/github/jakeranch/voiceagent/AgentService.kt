@@ -139,12 +139,6 @@ class AgentService : Service() {
                 abortFlag = false
                 continue
             }
-            // 0.5) 调试动作钩子（串行执行，测试用）
-            val actObj = actQueue.poll()
-            if (actObj != null) {
-                executeAct(actObj)
-                continue
-            }
             if (!LocalAsr.isReady) {
                 if (LocalAsr.state == "failed") {
                     StateBus.set(StateBus.State.FAULT)
