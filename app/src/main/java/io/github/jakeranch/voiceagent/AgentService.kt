@@ -187,18 +187,13 @@ class AgentService : Service() {
             LogBus.log("唤醒成功")
             wakeScreen()
             beep()
-            // 长期目标：跨唤醒提醒一次（半小时内不重复念）
+            // 长期目标：只在屏幕上提示，绝不抢在收音前说话（否则会盖掉主人的指令）
             val goals = GoalStore.active(this)
             if (goals.isNotEmpty() && System.currentTimeMillis() - lastGoalReminderAt > 30 * 60 * 1000L) {
                 lastGoalReminderAt = System.currentTimeMillis()
                 val g = goals.first()
                 ChatBus.agent("🎯 目标提醒：" + g.text)
-                speak("提醒一下，你的目标「" + g.text.take(18) + "」还在进行中")
-                var waited = 0
-                while (speaker.isReady && speaker.speaking && waited < 80) {
-                    delay(150)
-                    waited++
-                }
+                toast("目标提醒：" + g.text.take(20))
             }
             StateBus.set(StateBus.State.LISTENING)
             toast("我在听，请说指令")
@@ -221,12 +216,22 @@ class AgentService : Service() {
                 continue
             }
             cmd = cmd.trim()
-            // 用户又喊了一遍唤醒词：当作重新待命，不执行
-            if (isWakeWord(cmd) && cmd.length <= 12) {
+            // 先把唤醒词剥掉：像"小悉，体检"这种一口气说的，剩下才是指令。
+            // （以前直接判 isWakeWord，会把"小悉体检"整句当成只喊了唤醒词丢掉）
+            val stripped = cmd.replace(
+                Regex(
+                    "^(小悉小悉|小西小西|小溪小溪|小希小希|小夕小夕|小心小心|小息小息|" +
+                        "小悉|小西|小溪|小希|小夕|小熙|小息|小心)[，,。.!！\\s]*",
+                ),
+                "",
+            ).trim()
+            if (stripped.isBlank()) {
                 LogBus.log("只听到唤醒词：" + cmd)
                 StateBus.set(StateBus.State.IDLE)
                 continue
             }
+            if (stripped != cmd) LogBus.log("去掉唤醒词：" + cmd + " -> " + stripped)
+            cmd = stripped
             LogBus.log("指令：" + cmd)
             startBargeIn()
             val job = scope.launch {
@@ -352,9 +357,12 @@ class AgentService : Service() {
                 speak("那就不记了")
                 return
             }
-            // 说的是别的事，这个问题先放下
-            pendingMemoryText = null
-            StateBus.pendingMemory = ""
+            // 说的是别的事：如果只是噪声碎片（很短），先留着这次确认；
+            // 只有真的说了别的事情才放下，避免一句话被打断就丢失确认。
+            if (cmd.length >= 4) {
+                pendingMemoryText = null
+                StateBus.pendingMemory = ""
+            }
         }
         // 语音急停：主人不能碰屏幕，必须能喊停
         if (cmd == "停" || cmd == "停止" || cmd == "停下" || cmd == "别动" ||
