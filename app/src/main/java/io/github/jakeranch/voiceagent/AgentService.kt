@@ -133,7 +133,6 @@ class AgentService : Service() {
                 skipWakeOnce = false
                 beep()
                 StateBus.set(StateBus.State.LISTENING)
-                toast("我在听，请说指令")
                 StateBus.partialText = ""
                 LogBus.log("被打断后直接听下一句…")
                 startListeningIndicator()
@@ -193,10 +192,8 @@ class AgentService : Service() {
                 lastGoalReminderAt = System.currentTimeMillis()
                 val g = goals.first()
                 ChatBus.agent("🎯 目标提醒：" + g.text)
-                toast("目标提醒：" + g.text.take(20))
             }
             StateBus.set(StateBus.State.LISTENING)
-            toast("我在听，请说指令")
             // 不先念"在的"：TTS 会和麦克风抢声音，用户也常在这句里就把话说完了。
             // 先开录，等拿到指令再出声。
             delay(120)
@@ -208,6 +205,16 @@ class AgentService : Service() {
             LogBus.log("录音结束 " + (cmdWav?.size ?: 0) / 1024 + "KB")
             var cmd = cmdWav?.let { LocalAsr.transcribe(it) }
             StateBus.partialText = ""
+            if (cmd.isNullOrBlank()) {
+                // 嘈杂环境里短句很容易丢：同一轮再听一次，不让主人重新喊唤醒词
+                LogBus.log("这一轮没听清，再听一次…")
+                startListeningIndicator()
+                val again = recordUtterance(maxIdleSeconds = 10, partial = true, silenceOverride = 2_500L)
+                stopListeningIndicator()
+                cmd = again?.let { LocalAsr.transcribe(it) }
+                StateBus.partialText = ""
+                LogBus.log("重听结果：" + (cmd ?: ""))
+            }
             if (cmd.isNullOrBlank()) {
                 LogBus.log("这一轮没听到人说话")
                 ChatBus.agent("（没听清，再说一次「小悉小悉」）")
@@ -1720,16 +1727,10 @@ class AgentService : Service() {
     }
     private var listenToastJob: kotlinx.coroutines.Job? = null
 
-    /** 倾听期间持续显示「正在听」，直到录音结束（以前只有一闪而过的 Toast）。 */
+    /** 倾听期间只显示一个「正在听」悬浮条；不再弹 Toast（两个窗口会叠在一起）。 */
     private fun startListeningIndicator() {
         stopListeningIndicator()
         showListeningOverlay()
-        listenToastJob = scope.launch {
-            while (isActive) {
-                toast("🎙 正在听…（停 3 秒结束）")
-                delay(1_800)
-            }
-        }
     }
 
     private fun stopListeningIndicator() {
