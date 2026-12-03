@@ -988,6 +988,24 @@ class AgentService : Service() {
                 speak("大脑没有回应，检查一下网络")
                 return true
             }
+
+            // 人机同屏：我思考的这几秒里如果界面被别人动了（人点得更快/误触），
+            // 这次决策就已经过时了——直接丢掉，按新界面重新判断。
+            val screenAfter = runCatching { hands.dumpText() }.getOrNull().orEmpty()
+            val pkgAfter = runCatching { hands.currentPackage() }.getOrNull().orEmpty()
+            if (screenAfter.isNotBlank() && (pkgAfter != pkg || screenAfter.take(400) != screen.take(400))) {
+                LogBus.log("主人在我思考时动了手机：" + pkg + " -> " + pkgAfter + "，重新判断")
+                ChatBus.agent("👀 你刚动过手机，我按现在的位置继续")
+                history.append(
+                    "（主人在你思考时自己操作了，界面已经变化。现在是 " + pkgAfter +
+                        "，请以当前屏幕为准重新判断，不要重复已经完成的步骤）\n",
+                )
+                Trajectory.step(
+                    this, runId, step, pkgAfter, screenAfter, "human", "", "主人手动操作", 0,
+                )
+                delay(300)
+                continue
+            }
             val obj = runCatching { JSONObject(reply.trim()) }.getOrNull()
             if (obj == null) {
                 say(reply.take(120)); return true
@@ -1114,7 +1132,13 @@ class AgentService : Service() {
             )
             if (touchLike) {
                 val after = runCatching { hands.dumpText() }.getOrNull().orEmpty()
-                val noEffect = after.take(1200) == sig || human?.contains("没有") == true
+                // 元素突然消失：多半是主人已经操作过了，不能算"点了没反应"去按返回
+                if (human?.contains("没有") == true) {
+                    history.append("步骤${step}：要点的东西已经不在了，可能界面已变，下一步按当前屏幕重新判断\n")
+                    delay(600)
+                    continue
+                }
+                val noEffect = after.take(1200) == sig
                 if (noEffect) {
                     noEffectCount++
                     if (noEffectCount == 1) history.append("步骤${step}：点了，但界面没有任何变化\n")
