@@ -293,7 +293,8 @@ class AgentService : Service() {
         ChatBus.user(raw)
         // 上一轮在问"习惯用哪个应用"
         pendingHabitKind?.let { kind ->
-            val appName = listOf("美居", "美的", "米家", "小米").firstOrNull { cmd.contains(it) }
+            val appName = listOf("美居", "美的", "米家", "小米", "高德", "微信", "滴滴")
+                .firstOrNull { cmd.contains(it) }
             val yes = cmd.contains("是") || cmd.contains("对") || cmd.contains("嗯") ||
                 cmd.contains("可以") || cmd.contains("行") || cmd.contains("用")
             val no = cmd.contains("不") || cmd.contains("没")
@@ -609,7 +610,21 @@ class AgentService : Service() {
             val from = obj.optString("from", "").trim().let { if (it == "null") "" else it }
             val whenText = obj.optString("when", "").trim().let { if (it == "null") "" else it }
             if (to.isBlank()) return false
-            if (cmd.contains("微信")) {
+            if (cmd.contains("微信") || cmd.contains("滴滴")) {
+                speak("正在微信里打开打车")
+                val resWx = Skills.wechatTaxiPreview(to)
+                if (resWx != null) { speak(resWx); return true }
+            }
+            // 打车用哪个 App 也要按主人习惯来：第一次问一次，之后照办
+            val taxiApp = habitFor("打车")
+            if (taxiApp == null) {
+                pendingHabitKind = "打车"
+                pendingHabitCmd = cmd
+                pendingHabitApp = "高德地图"
+                speak("打车你平时用高德地图，还是微信里的滴滴？说一个，我记住，以后都按这个来")
+                return true
+            }
+            if (taxiApp.contains("微信")) {
                 speak("正在微信里打开打车")
                 val resWx = Skills.wechatTaxiPreview(to)
                 if (resWx != null) { speak(resWx); return true }
@@ -679,6 +694,11 @@ class AgentService : Service() {
                     ?.let { startActivity(it) }
             }
             delay(2_500)
+            // 打开 App 后可能有权限弹窗挡着，先自己点掉
+            AutoDialog.handle(HandsService.instance)?.let { done ->
+                LogBus.log("空调：处理弹窗 " + done)
+                delay(1_500)
+            }
             val screen = HandsService.instance?.dumpText().orEmpty()
             val hasAc = screen.contains("空调") || screen.contains("℃") || screen.contains("温度") ||
                 screen.contains("制冷") || screen.contains("制热")
@@ -942,6 +962,12 @@ class AgentService : Service() {
                 return true
             }
             val stepStart = System.currentTimeMillis()
+            // 每步动手前先看看有没有权限弹窗挡路，有就自己点掉
+            AutoDialog.handle(hands)?.let { done ->
+                history.append("（自动处理弹窗：${done}）\n")
+                delay(1_200)
+                continue
+            }
             val screen = runCatching { hands.dumpText() }.getOrNull().orEmpty()
             val pkg = hands.currentPackage()
             val sig = screen.take(1200)

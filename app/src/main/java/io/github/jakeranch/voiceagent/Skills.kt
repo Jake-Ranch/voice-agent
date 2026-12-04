@@ -274,20 +274,26 @@ object Skills {
         delay(4_500)
         if (aborted()) return "已停止"
         val key = visionKey(h)
-        // 先试缓存路线（省一次视觉推理）；没有缓存就点已知位置（实测 0.358,0.149 命中「打车」标签）
-        if (replayRoute("amap_taxi_tab")) {
-            LogBus.log("打车：走缓存路线，跳过视觉")
-        } else {
+        // 先按文字点「打车」标签（高德改版后写死坐标会点到「租车」），点不到再用坐标兜底
+        val tappedByText = h.tapByText("打车") || h.tapByTextContains("打车")
+        if (!tappedByText) {
             h.tapByFraction(0.358f, 0.149f)
-            LogBus.log("点「打车」标签：0.358,0.149")
-            delay(3_000)
-            val bmp = h.screenshotBitmap(1080)
-            if (bmp != null) {
-                Routes.save(
-                    h, "amap_taxi_tab",
-                    listOf(Routes.Step(0.358f, 0.149f, 4_500, Routes.patch(bmp, 0.358f, 0.149f), "打车标签")),
-                )
+            LogBus.log("打车：点标签用坐标兜底 0.358,0.149")
+        } else {
+            LogBus.log("打车：点标签命中文字「打车」")
+        }
+        delay(3_000)
+        val afterTap = h.dumpText()
+        if (!afterTap.contains("立即打车") &&
+            (afterTap.contains("租车") || afterTap.contains("租一辆") || afterTap.contains("日租"))
+        ) {
+            LogBus.log("打车：点到租车页了，返回重来")
+            h.back()
+            delay(1_500)
+            if (!(h.tapByText("打车") || h.tapByTextContains("打车"))) {
+                h.tapByFraction(0.358f, 0.149f)
             }
+            delay(2_500)
         }
         delay(4_000)
         var price: String? = null
@@ -409,16 +415,31 @@ object Skills {
             LogBus.log("微信打车：已处理首次弹窗")
         }
         if (h.currentPackage() != "com.tencent.mm") return "滴滴小程序没打开"
+        // 首次进小程序常弹"微信申请获取位置权限"，自己点允许
+        AutoDialog.handle(h)?.let { done ->
+            delay(1_500)
+            LogBus.log("微信打车：权限弹窗 " + done)
+        }
         LogBus.log("微信打车：填目的地 " + dest)
         LogBus.log("微信打车：填目的地 " + dest)
         // 视觉定位「您想去哪里」，避免点到代驾/顺风车图标
         var tappedInput = false
-        if (key.isNotBlank()) {
+        // 滴滴小程序的输入框在无障碍树里有文字，优先按文字点，比视觉坐标可靠得多
+        val beforeTap = h.dumpText()
+        if (beforeTap.contains("您去哪儿") || beforeTap.contains("您想去哪") || beforeTap.contains("您要去哪")) {
+            tappedInput = h.tapByText("您去哪儿") || h.tapByTextContains("您去哪儿") ||
+                h.tapByTextContains("您想去哪") || h.tapByTextContains("您要去哪")
+            if (tappedInput) LogBus.log("微信打车：点输入框（文字命中）")
+        }
+        if (!tappedInput && key.isNotBlank()) {
             val p = Vision.locate(key, h, "点击滴滴打车首页上的「您想去哪里」输入框（不要点代驾、顺风车等图标）", "")
-            if (p != null && p.second < 0.60f) {
+            // 视觉偶尔会给出左上角这种离谱坐标，先做范围校验
+            if (p != null && p.first in 0.20f..0.85f && p.second in 0.15f..0.55f) {
                 h.tapByFraction(p.first, p.second)
                 tappedInput = true
                 LogBus.log("微信打车：视觉点输入框 " + p.first + "," + p.second)
+            } else {
+                LogBus.log("微信打车：视觉坐标不合理（" + p + "），用兜底坐标")
             }
         }
         if (!tappedInput) {
@@ -426,8 +447,23 @@ object Skills {
             LogBus.log("微信打车：按比例点输入框 0.5,0.54")
         }
         delay(2_000)
-        delay(2_000)
-        val typed = h.typeText(dest) || h.typeWithoutNode(dest)
+        // 滴滴首次会先弹「选择城市」：先退出来再点目的地输入框
+        var screenNow = h.dumpText()
+        if (screenNow.contains("城市中文名或拼音") || screenNow.contains("请输入起点")) {
+            LogBus.log("微信打车：进了城市选择页，退回")
+            h.back()
+            delay(1_500)
+            h.tapByFraction(0.500f, 0.540f)
+            delay(1_500)
+            screenNow = h.dumpText()
+        }
+        var typed = h.typeText(dest) || h.typeWithoutNode(dest)
+        if (!typed) {
+            LogBus.log("微信打车：第一次没输进去，重新聚焦再试")
+            h.tapByFraction(0.500f, 0.540f)
+            delay(1_200)
+            typed = h.typeText(dest) || h.typeWithoutNode(dest)
+        }
         LogBus.log("微信打车：输入目的地 typed=" + typed)
         delay(3_500)
         if (key.isNotBlank()) {
