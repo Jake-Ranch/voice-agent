@@ -65,6 +65,12 @@ object Shopping {
             LogBus.log("购物：处理首启弹窗 " + it)
             kotlinx.coroutines.delay(1_500)
         }
+        // 淘宝/天猫一进来会连环弹广告、优惠券、升级、登录引导：连续清几轮
+        val closed = PopupDismisser.sweep(h, rounds = 4, gapMs = 1_300L)
+        if (closed > 0) {
+            LogBus.log("购物：清了 " + closed + " 个弹窗")
+            kotlinx.coroutines.delay(1_000)
+        }
 
         if (it.cameraFirst) {
             LogBus.log("购物：走拍照搜同款")
@@ -81,15 +87,24 @@ object Shopping {
             return null
         }
 
-        // 普通文字搜索：点搜索框 → 输入 → 回车
-        if (!(h.tapByTextContains("搜索") || h.tapById("search"))) {
-            h.tapByFraction(0.5f, 0.10f)
-        }
+        // 普通文字搜索：点的是"搜索输入框"，不是右边那个橙色"搜索"按钮
+        h.tapByFraction(0.40f, 0.088f)
         kotlinx.coroutines.delay(1_500)
-        val typed = h.typeText(it.query) || h.typeWithoutNode(it.query)
+        var typed = h.typeText(it.query) || h.typeWithoutNode(it.query)
+        if (!typed) {
+            // 淘宝搜索框是自绘控件，控件树里没有 EditText：改用剪贴板+长按粘贴
+            LogBus.log("购物：控件树输入不了，改长按粘贴")
+            typed = h.pasteViaMenu(it.query, 0.40f, 0.088f)
+        }
+        if (!typed) {
+            LogBus.log("购物：再试一次，点输入框左半部分")
+            h.tapByFraction(0.28f, 0.088f)
+            kotlinx.coroutines.delay(1_200)
+            typed = h.typeText(it.query) || h.pasteViaMenu(it.query, 0.28f, 0.088f)
+        }
         if (!typed) return "搜索词没输进去（淘宝搜索框没拿到焦点，或需要启用小悉输入法）"
         h.pressImeEnter()
-        kotlinx.coroutines.delay(4_500)
+        kotlinx.coroutines.delay(5_000)
         return null
     }
 }
