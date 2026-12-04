@@ -291,6 +291,23 @@ class AgentService : Service() {
         StateBus.pendingSend = false
         if (cmd.isBlank()) return
         ChatBus.user(raw)
+        // 上一轮在问"要不要改习惯"
+        pendingHabitChange?.let { (kind, old, new) ->
+            val yes = cmd.contains("是") || cmd.contains("对") || cmd.contains("改") ||
+                cmd.contains("好") || cmd.contains("可以")
+            val no = cmd.contains("不用") || cmd.contains("不改") || cmd.contains("保持") || cmd.contains("不要")
+            if (yes && !no) {
+                saveHabit(kind, new)
+                pendingHabitChange = null
+                speak("好，改成用「" + new + "」" + kind)
+                return
+            }
+            if (no) {
+                pendingHabitChange = null
+                speak("好，还是用「" + old + "」")
+                return
+            }
+        }
         // 上一轮在问"习惯用哪个应用"
         pendingHabitKind?.let { kind ->
             val appName = listOf("美居", "美的", "米家", "小米", "高德", "微信", "滴滴")
@@ -674,6 +691,36 @@ class AgentService : Service() {
     /** 系统能力分流：命中就执行并返回提示语，没命中返回 null 交给后面的技能/大模型。 */
     private suspend fun systemSkill(cmd: String, wantSend: Boolean): String? {
         val ctx = this
+        // 习惯变更：说"打车用微信"这类和已记录习惯不一致时，先问一句要不要改
+        val habitChange = detectHabitChange(cmd)
+        if (habitChange != null) {
+            pendingHabitChange = habitChange
+            speak("你现在记的是用「" + habitChange.second + "」" + habitChange.first +
+                "，要改成「" + habitChange.third + "」吗？说是我就改，说不用就保持")
+            return ""
+        }
+        // 购物：淘宝/天猫/京东/拼多多（只加购物车，绝不代付款）
+        if (Shopping.looksLikeShopping(cmd)) {
+            val intent = Shopping.parse(cmd, apiKey())
+                ?: return "没听清要买什么，再说一次（比如「帮我在淘宝搜 M3 螺丝」）"
+            announce("好的，去" + intent.appName + "找「" + intent.query + "」")
+            Advisor.adviceFor(intent.query, intent.specs)?.let { adv ->
+                LogBus.log("秘书提醒：" + adv)
+                speak("顺便提醒：" + adv)
+            }
+            val err = Shopping.openAndSearch(this, intent)
+            if (err != null) return err
+            runAgent(
+                "在" + intent.appName + "里完成这次购物：" + cmd +
+                    "。挑选原则：规格必须符合" + (intent.specs.ifBlank { "主人说的要求" }) +
+                    "，优先包邮、好评率高、7天无理由、旗舰店或大厂；" +
+                    "最后只把商品加入购物车，绝对不要提交订单、不要付款。",
+                false,
+                announceFirst = false,
+            )
+            // 已经自己说完并执行完了，返回空串让上层别再重复播报
+            return ""
+        }
         // 空调：先按主人习惯来；没记过习惯就先问一次，问完记住
         if (cmd.contains("空调")) {
             val kind = "空调"
@@ -1238,6 +1285,7 @@ class AgentService : Service() {
         return when (obj.optString("action")) {
             "tap_text" -> {
                 val t = obj.optString("text")
+                if (PayGuard.isDangerous(t)) return PayGuard.refusal(t)
                 if (hands.tapByText(t) || hands.tapByTextContains(t)) "点了「${t}」" else "屏幕上没有「${t}」"
             }
             "tap_id" -> {
@@ -1317,6 +1365,10 @@ class AgentService : Service() {
     /** 目标提醒的冷却时间，避免每次唤醒都念。 */
     @Volatile
     private var lastGoalReminderAt: Long = 0L
+
+    /** 等待确认的习惯变更：(类别, 旧, 新)。 */
+    @Volatile
+    private var pendingHabitChange: Triple<String, String, String>? = null
 
     /** 等待用户确认"习惯用哪个应用"的动作类别 + 原指令。 */
     @Volatile
@@ -1662,6 +1714,32 @@ class AgentService : Service() {
         return clean.take(1900) + "\n……（中间省略 " + (clean.length - 2400) + " 字）……\n" + clean.takeLast(500)
     }
 
+    /** 识别"和已记录习惯不一致"的变更请求，例如已记高德、却说"打车用微信"。 */
+    private fun detectHabitChange(cmd: String): Triple<String, String, String>? {
+        val kind = when {
+            cmd.contains("打车") -> "打车"
+            cmd.contains("空调") -> "空调"
+            else -> return null
+        }
+        val current = habitFor(kind) ?: return null
+        val wanted = when (kind) {
+            "打车" -> when {
+                cmd.contains("微信") || cmd.contains("滴滴") -> "微信"
+                cmd.contains("高德") -> "高德"
+                else -> return null
+            }
+            else -> when {
+                cmd.contains("美居") -> "美的美居"
+                cmd.contains("米家") -> "米家"
+                else -> return null
+            }
+        }
+        if (current.contains(wanted) || wanted.contains(current)) return null
+        // 只有明确在说"用/改/换成"才算变更，避免把普通指令误判
+        if (!(cmd.contains("用") || cmd.contains("改") || cmd.contains("换"))) return null
+        return Triple(kind, current, wanted)
+    }
+
     /** 查这类事记住的习惯，例如「空调」→「美的美居」。 */
     private fun habitFor(kind: String): String? =
         MemoryStore.all(this)
@@ -1669,8 +1747,11 @@ class AgentService : Service() {
             ?.text?.substringAfter("=")?.trim()
             ?.takeIf { it.isNotBlank() }
 
-    /** 把习惯写进长期记忆。 */
+    /** 把习惯写进长期记忆：先清掉同类旧条目，否则旧值会一直生效。 */
     private fun saveHabit(kind: String, app: String) {
+        MemoryStore.all(this)
+            .filter { it.text.startsWith(HABIT_PREFIX + kind) }
+            .forEach { MemoryStore.forget(this, it.text) }
         MemoryStore.remember(this, HABIT_PREFIX + kind + " = " + app)
         LogBus.log("记住习惯：" + kind + " -> " + app)
     }
