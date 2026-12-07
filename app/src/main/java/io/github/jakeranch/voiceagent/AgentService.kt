@@ -291,6 +291,38 @@ class AgentService : Service() {
         StateBus.pendingSend = false
         if (cmd.isBlank()) return
         ChatBus.user(raw)
+        // 精确点击（调试/自动化用）：坐标 500 900
+        Regex("^坐标[:：]?\\s*(\\d+)\\s*[,， ]\\s*(\\d+)$").find(cmd.trim())?.let { m ->
+            val x = m.groupValues[1].toFloat()
+            val y = m.groupValues[2].toFloat()
+            val ok = HandsService.instance?.tapAt(x, y) ?: false
+            LogBus.log("坐标点击：" + x + "," + y + " -> " + ok)
+            speak(if (ok) "点了" else "点不了")
+            return
+        }
+        // 上一轮给过秘书建议，这一轮看主人同不同意
+        pendingAdviceKey?.let { key ->
+            val yes = cmd.contains("要") || cmd.contains("加") || cmd.contains("好") || cmd.contains("可以")
+            val no = cmd.contains("不用") || cmd.contains("不要") || cmd.contains("算了")
+            if (yes && !no) {
+                MemoryStore.remember(this, "[建议] " + key + " = 接受")
+                val extra = pendingAdviceExtra
+                val app = pendingAdviceApp
+                val q = pendingAdviceQuery
+                pendingAdviceKey = null
+                speak("好，我一起找")
+                if (extra.isNotBlank() && q.isNotBlank()) {
+                    handleCommand("帮我在" + app + "买" + q + "和" + extra)
+                }
+                return
+            }
+            if (no) {
+                MemoryStore.remember(this, "[建议] " + key + " = 拒绝")
+                pendingAdviceKey = null
+                speak("好，不要就不加")
+                return
+            }
+        }
         // 上一轮在问"要不要改习惯"
         pendingHabitChange?.let { (kind, old, new) ->
             val yes = cmd.contains("是") || cmd.contains("对") || cmd.contains("改") ||
@@ -486,6 +518,10 @@ class AgentService : Service() {
             runAgent(cmd, wantSend)
         } catch (t: Throwable) {
             LogBus.log("处理异常：${t.javaClass.simpleName}: ${t.message}")
+            runCatching {
+                val f = java.io.File(filesDir, "errors.log")
+                f.appendText("[" + nowText() + "] " + cmd + "\n" + t.stackTraceToString() + "\n\n")
+            }
             val m = "出错了，我先停下来"
             ChatBus.agent(m)
             speaker.speak(m)
@@ -704,9 +740,16 @@ class AgentService : Service() {
             val intent = Shopping.parse(cmd, apiKey())
                 ?: return "没听清要买什么，再说一次（比如「帮我在淘宝搜 M3 螺丝」）"
             announce("好的，去" + intent.appName + "找「" + intent.query + "」")
-            Advisor.adviceFor(intent.query, intent.specs)?.let { adv ->
-                LogBus.log("秘书提醒：" + adv)
-                speak("顺便提醒：" + adv)
+            val answered = { k: String ->
+                MemoryStore.all(this).any { it.text.startsWith("[建议] " + k) }
+            }
+            Advisor.forQuery(intent.query, intent.specs, answered)?.let { adv ->
+                LogBus.log("秘书提醒：" + adv.text)
+                pendingAdviceKey = adv.key
+                pendingAdviceExtra = adv.extra
+                pendingAdviceApp = intent.appName
+                pendingAdviceQuery = intent.query
+                speak("顺便提醒：" + adv.text)
             }
             val err = Shopping.openAndSearch(this, intent)
             if (err != null) return err
@@ -1366,6 +1409,12 @@ class AgentService : Service() {
     @Volatile
     private var lastGoalReminderAt: Long = 0L
 
+    /** 秘书建议的待答案：类别、补充关键词、原 App、原查询。 */
+    @Volatile private var pendingAdviceKey: String? = null
+    @Volatile private var pendingAdviceExtra: String = ""
+    @Volatile private var pendingAdviceApp: String = "淘宝"
+    @Volatile private var pendingAdviceQuery: String = ""
+
     /** 等待确认的习惯变更：(类别, 旧, 新)。 */
     @Volatile
     private var pendingHabitChange: Triple<String, String, String>? = null
@@ -1948,7 +1997,7 @@ class AgentService : Service() {
             rec.release()
         }
         val pcm = out.toByteArray()
-        LogBus.log("录音电平 peak=" + peakRms.toInt() + " 语音=" + speechSeen + " 长度=" + (pcm.size / 32000.0) + "s")
+        if (speechSeen) LogBus.log("录音电平 peak=" + peakRms.toInt() + " 长度=" + (pcm.size / 32000.0) + "s")
         if (!speechSeen || pcm.size < 16000) return@withContext null
         wav(pcm)
     }
