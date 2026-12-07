@@ -93,7 +93,8 @@ object Shopping {
         if (key.isBlank()) return "没有视觉密钥，看不了商品图"
         val prompt = "这是淘宝商品页截图。主人的要求：" + goal +
             "（规格：" + specs.ifBlank { "不限" } + "）。" +
-            "只输出 JSON：{\"action\":\"tap_item|scroll|add_cart|done|cancel\",\"x\":0.5,\"y\":0.6,\"why\":\"一句话\"}。" +
+            "只输出 JSON：{\"action\":\"tap_item|scroll|add_cart|done|cancel\",\"x\":0.52,\"y\":0.61,\"why\":\"一句话\"}。" +
+            "x/y 用 0~1 的比例（屏幕宽/高的百分比，0.5 表示正中），必须是你要点的商品图片位置。" +
             "tap_item 给商品的图片或标题坐标(0~1)；本屏都不合适就 scroll 往下看；" +
             "已经在详情页且规格合适就 add_cart（只加购物车，绝不付款）；cancel 表示放弃。"
         var scrolls = 0
@@ -133,6 +134,19 @@ object Shopping {
             }
             LogBus.log("购物视觉原始返回：" + raw.take(160))
             val action = obj.optString("action")
+            // 模型有时回 "cell":"C5" 或 "x":"52%" 这种格式，统一换算成 0~1
+            fun norm(v: String): Float? {
+                val t = v.trim().replace("%", "")
+                val f = t.toFloatOrNull() ?: return null
+                return if (t != v.trim() || f > 1f) (f / 100f).coerceIn(0f, 1f) else f
+            }
+            var px = norm(obj.optString("x")) ?: 0.5f
+            var py = norm(obj.optString("y")) ?: 0.6f
+            val cellStr = obj.optString("cell")
+            if (cellStr.isNotBlank()) {
+                val cp = runCatching { Vision.parseCell(cellStr) }.getOrNull()
+                if (cp != null) { px = cp.first; py = cp.second }
+            }
             if (action == sameAction) {
                 sameCount++
                 if (sameCount >= 3) {
@@ -162,7 +176,8 @@ object Shopping {
                     }
                 }
                 "tap_item" -> {
-                    h.tapByFraction(x.coerceIn(0.05f, 0.95f), y.coerceIn(0.05f, 0.95f))
+                    LogBus.log("购物视觉：点商品坐标 " + px + "," + py + "（cell=" + cellStr + "）")
+                    h.tapByFraction(px.coerceIn(0.05f, 0.95f), py.coerceIn(0.05f, 0.95f))
                     kotlinx.coroutines.delay(3_000)
                     inDetail = true
                     LogBus.log("购物视觉：已点进商品，下一轮看详情页")
