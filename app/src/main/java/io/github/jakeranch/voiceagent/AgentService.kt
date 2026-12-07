@@ -323,6 +323,24 @@ class AgentService : Service() {
             speak(if (ok2) "打好了" else "打不进去")
             return
         }
+        // 上一轮在问"有没有实物"
+        pendingShopAsk?.let { s ->
+            val parts = s.split("|")
+            if (parts.size == 3) {
+                val app = parts[0]
+                val q = parts[1]
+                val spec = parts[2]
+                val no = cmd.contains("没有") || cmd.contains("不在") || cmd.contains("没用")
+                pendingShopAsk = null
+                if (no) {
+                    handleCommand("在" + app + "买" + q + (if (spec.isNotBlank()) " " + spec else ""))
+                } else {
+                    handleCommand("在" + app + "拍照搜同款" + q)
+                }
+                return
+            }
+            pendingShopAsk = null
+        }
         // 上一轮给过秘书建议，这一轮看主人同不同意
         pendingAdviceKey?.let { key ->
             val yes = cmd.contains("要") || cmd.contains("加") || cmd.contains("好") || cmd.contains("可以")
@@ -761,7 +779,13 @@ class AgentService : Service() {
         // 购物：淘宝/天猫/京东/拼多多（只加购物车，绝不代付款）
         if (Shopping.looksLikeShopping(cmd)) {
             val intent = Shopping.parse(cmd, apiKey())
-                ?: return "没听清要买什么，再说一次（比如「帮我在淘宝搜 M3 螺丝」）"
+                ?: return "没听清要买什么，再说一次"
+            // 拍照搜同款必须先问：手边有没有实物？没实物就该按名字搜
+            if (intent.cameraFirst && !cmd.contains("拍照搜")) {
+                pendingShopAsk = intent.appName + "|" + intent.query + "|" + intent.specs
+                speak("你手边有这个东西的实物吗？有的话我开拍照搜同款；没有我就按名字搜")
+                return ""
+            }
             announce("去" + intent.appName + "找「" + intent.query + "」")
             val answered = { k: String ->
                 MemoryStore.all(this).any { it.text.startsWith("[建议] " + k) }
@@ -1431,6 +1455,9 @@ class AgentService : Service() {
     /** 目标提醒的冷却时间，避免每次唤醒都念。 */
     @Volatile
     private var lastGoalReminderAt: Long = 0L
+
+    /** 等主人回答"有没有实物"：app|query|specs。 */
+    @Volatile private var pendingShopAsk: String? = null
 
     /** 秘书建议的待答案：类别、补充关键词、原 App、原查询。 */
     @Volatile private var pendingAdviceKey: String? = null
