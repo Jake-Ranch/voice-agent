@@ -252,6 +252,28 @@ class HandsService : AccessibilityService() {
         return if (r.width() > 0 && r.height() > 0) tapAt(r.exactCenterX(), r.exactCenterY()) else false
     }
 
+    /** 屏幕尺寸（固定流程里算点击位置用）。 */
+    fun screenSize(): Pair<Int, Int> = realScreen()
+
+    /** 找到含某段文字的节点并返回它的屏幕坐标范围。 */
+    fun boundsOfText(fragment: String): Rect? {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+        queue.add(root)
+        var guard = 0
+        while (queue.isNotEmpty() && guard++ < 3000) {
+            val n = queue.removeFirst()
+            val t = n.text?.toString().orEmpty()
+            if (t.contains(fragment) && n.isVisibleToUser) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.width() > 0 && r.height() > 0) return r
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        }
+        return null
+    }
+
     /** 真实屏幕尺寸（含状态栏/导航栏），不能用 resources.displayMetrics，否则会偏上。 */
     private fun realScreen(): Pair<Int, Int> {
         return try {

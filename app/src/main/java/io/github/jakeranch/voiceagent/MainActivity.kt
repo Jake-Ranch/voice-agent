@@ -60,15 +60,37 @@ class MainActivity : Activity() {
         val names = missing.joinToString("\n") { item ->
             if (item.hint.isBlank()) "• " + item.name else "• " + item.name + "\n   （" + item.hint + "）"
         }
-        setupDialog = AlertDialog.Builder(this)
+        val imeMissing = missing.any { it.name.contains("输入法") }
+        val builder = AlertDialog.Builder(this)
             .setTitle("还差 " + missing.size + " 项才能正常用")
-            .setMessage(names + "\n\n点「去开启」会直接跳到对应设置页；开完返回这里会自动检查下一项。")
-            .setPositiveButton("去开启") { _, _ ->
-                runCatching { startActivity(missing.first().intent) }
-            }
+            .setMessage(
+                names + "\n\n" +
+                    if (imeMissing) "点「自动开启输入法」我用无障碍去点设置，开完自动把键盘切回搜狗。"
+                    else "点「去开启」会直接跳到对应设置页，开完回来自动检查下一项。",
+            )
             .setNegativeButton("稍后", null)
             .setOnDismissListener { setupDialog = null }
-            .show()
+        if (imeMissing) {
+            builder.setPositiveButton("自动开启输入法") { _, _ ->
+                Toast.makeText(this, "正在打开设置…", Toast.LENGTH_SHORT).show()
+                Thread {
+                    val msg = kotlinx.coroutines.runBlocking { SetupFlow.enableIme(this@MainActivity) }
+                    runOnUiThread {
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        setupShownFor = ""
+                        checkSetup()
+                    }
+                }.start()
+            }
+            builder.setNeutralButton("手动去设置") { _, _ ->
+                runCatching { startActivity(Settings.ACTION_INPUT_METHOD_SETTINGS.let { Intent(it) }) }
+            }
+        } else {
+            builder.setPositiveButton("去开启") { _, _ ->
+                runCatching { startActivity(missing.first().intent) }
+            }
+        }
+        setupDialog = builder.show()
     }
 
     private val handler = Handler(Looper.getMainLooper())

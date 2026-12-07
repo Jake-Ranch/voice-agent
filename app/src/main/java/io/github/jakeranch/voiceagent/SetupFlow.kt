@@ -1,0 +1,71 @@
+package io.github.jakeranch.voiceagent
+
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
+import android.view.inputmethod.InputMethodManager
+import kotlinx.coroutines.delay
+
+/**
+ * 固定点击流程：用无障碍一步步点系统设置，把小悉输入法打开，再把键盘切回搜狗。
+ * 全程不经过大模型，避免"点歪了"。
+ */
+object SetupFlow {
+
+    private fun imeEnabled(ctx: Context): Boolean = runCatching {
+        ctx.getSystemService(InputMethodManager::class.java)
+            .enabledInputMethodList.any { it.id.contains("XiIme") }
+    }.getOrDefault(false)
+
+    private fun defaultIme(ctx: Context): String = runCatching {
+        Settings.Secure.getString(ctx.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD).orEmpty()
+    }.getOrDefault("")
+
+    suspend fun enableIme(ctx: Context): String {
+        val h = HandsService.instance ?: return "先开无障碍，才能自动点设置"
+        if (imeEnabled(ctx)) return "小悉输入法已经是开着的"
+        val intent = Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { ctx.startActivity(intent) }.onFailure { return "打不开输入法设置" }
+        delay(1_500)
+
+        if (!(h.tapByText("输入法管理") || h.tapByTextContains("输入法管理"))) {
+            return "没找到「输入法管理」，请手动开启"
+        }
+        delay(1_500)
+
+        val row = h.boundsOfText("小悉输入法") ?: return "列表里没有「小悉输入法」，请手动开启"
+        val (screenW, _) = h.screenSize()
+        // 开关在整行的右侧
+        val toggleX = (screenW - 90f).coerceAtLeast(row.right - 40f)
+        h.tapAt(toggleX, row.exactCenterY())
+        LogBus.log("自动开启输入法：点开关 (" + toggleX + "," + row.exactCenterY() + ")")
+        delay(1_200)
+
+        // MIUI 会弹「注意：重启后需解锁才能运行此应用」确认框
+        if (h.dumpText().contains("注意")) {
+            h.tapByText("确定") || h.tapByTextContains("确定")
+            delay(1_200)
+        }
+        if (!imeEnabled(ctx)) return "没点开，请手动开启"
+
+        // 开启后系统会把它设成默认键盘：立刻切回搜狗
+        repeat(2) {
+            h.back()
+            delay(700)
+        }
+        if (h.tapByText("当前输入法") || h.tapByTextContains("当前输入法")) {
+            delay(1_200)
+            if (h.tapByText("搜狗输入法小米版") || h.tapByTextContains("搜狗")) {
+                delay(500)
+                h.tapByText("确定") || h.tapByTextContains("确定")
+                delay(800)
+            }
+        }
+        return if (defaultIme(ctx).contains("XiIme")) {
+            "小悉输入法已开启，但键盘还是它，请在「当前输入法」里切回搜狗"
+        } else {
+            "小悉输入法已开启，键盘仍是搜狗"
+        }
+    }
+}
