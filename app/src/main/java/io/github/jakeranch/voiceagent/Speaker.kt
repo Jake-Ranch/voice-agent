@@ -21,10 +21,9 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
     private var engineIndex = 0
     private var player: MediaPlayer? = null
 
+    // 只用一个引擎，避免中途换引擎导致音色变化
     private val engines = listOf(
-        null,
         "com.xiaomi.mibrain.speech",
-        "com.google.android.tts",
     )
 
     @Volatile
@@ -281,12 +280,8 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
         val enabled = appContext.getSharedPreferences(MainActivity.PREFS, 0)
             .getBoolean("speaker_enabled", true)
         if (!enabled) return
-        // 统一走系统 TTS：本地离线女声只在部分句子成功，会导致同一轮里两种音色。
-        // 需要恢复本地女声时把 use_local_tts 打开即可（下面这行是唯一的开关点）。
-        val useLocal = appContext.getSharedPreferences(MainActivity.PREFS, 0)
-            .getBoolean("use_local_tts", false)
-        if (useLocal && localReady && speakLocal(text)) return
-        LogBus.log("朗读走系统 TTS（本地女声=" + useLocal + "）")
+        // 只用系统 TTS 的唯一引擎，本地离线女声不再参与（保证全程一种音色）
+        LogBus.log("朗读：系统 TTS 唯一引擎")
         val t = tts
         if (!isReady || t == null) {
             LogBus.log("没声音（TTS 未就绪）：" + text)
