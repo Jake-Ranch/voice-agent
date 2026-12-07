@@ -160,6 +160,18 @@ object Shopping {
         return "看了 " + maxRounds + " 屏还没定下来，你帮我看一眼"
     }
 
+    /** 淘宝界面位置固定：第一次定准后记下来，以后直接用，视觉只在明显失效时重定位。 */
+    private fun cachedPoint(ctx: Context, key: String, dx: Float, dy: Float): Pair<Float, Float> {
+        val sp = ctx.getSharedPreferences("shop_cache", Context.MODE_PRIVATE)
+        return sp.getFloat(key + "_x", dx) to sp.getFloat(key + "_y", dy)
+    }
+
+    private fun rememberPoint(ctx: Context, key: String, p: Pair<Float, Float>) {
+        ctx.getSharedPreferences("shop_cache", Context.MODE_PRIVATE).edit()
+            .putFloat(key + "_x", p.first).putFloat(key + "_y", p.second).apply()
+        LogBus.log("购物：记住坐标 " + key + " = " + p.first + "," + p.second)
+    }
+
     /** 出错时截一张现场图，存到 files/shots/，方便定位问题。 */
     private fun saveShot(ctx: Context, h: HandsService): java.io.File? = runCatching {
         val bmp = h.screenshotBitmap(1080) ?: return null
@@ -208,16 +220,26 @@ object Shopping {
             // 快门：优先文字/资源 id；兜底用实测快门的比例（0.478,0.684 ≈ 516,1641），
             // 之前写的 (0.5,0.93) 是底部导航栏，永远按不到。
             if (!(h.tapById("shutter") || h.tapByTextContains("拍摄") || h.tapByText("拍照"))) {
-                LogBus.log("购物：按实测坐标点快门")
-                h.tapByFraction(0.478f, 0.684f)
+                val shutter = cachedPoint(ctx, "shutter", 0.478f, 0.684f)
+                LogBus.log("购物：按记住的快门坐标 " + shutter.first + "," + shutter.second)
+                h.tapByFraction(shutter.first, shutter.second)
             }
             kotlinx.coroutines.delay(7_000)
             return null
         }
 
-        // 普通文字搜索：优先按控件 id 点搜索框（不同页面坐标不一样，id 稳定）
-        val opened = h.tapById("searchEdit") || h.tapByTextContains("搜宝贝")
-        if (!opened) h.tapByFraction(0.40f, 0.088f)
+        // 普通文字搜索：先用记住的坐标（淘宝搜索栏位置固定），再退回按 id
+        val cachedSearch = cachedPoint(ctx, "search", 0.40f, 0.088f)
+        var opened = false
+        h.tapByFraction(cachedSearch.first, cachedSearch.second)
+        kotlinx.coroutines.delay(1_200)
+        opened = h.dumpText().contains("搜宝贝") || h.keyboardReady()
+        if (!opened) {
+            LogBus.log("购物：记住的搜索框坐标没生效，按 id 重定位")
+            opened = h.tapById("searchEdit") || h.tapByTextContains("搜宝贝")
+            if (opened) rememberPoint(ctx, "search", cachedSearch)
+            if (!opened) h.tapByFraction(0.40f, 0.088f)
+        }
         LogBus.log("购物：点搜索框(按id)=" + opened)
         // 淘宝搜索框有节点（id=searchEdit），SET_TEXT 不依赖键盘；多试几次、每次重点一下
         kotlinx.coroutines.delay(2_500)
