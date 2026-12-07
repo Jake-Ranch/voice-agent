@@ -1129,6 +1129,13 @@ class AgentService : Service() {
             }
 
             val prompt = buildString {
+                // 行为准则：所有功能共用，避免死板地按字面匹配
+                append("【行为准则】\n")
+                append("1) 不确定就先问一句，别猜；没实物/没登录/没权限就直说，不要假装能办。\n")
+                append("2) 动手前用一句话说明你要做什么；换模式（拍照、网页、换 App）必须先问主人。\n")
+                append("3) 主人给的规格（型号/尺寸/颜色）必须核对，找不到就说明，不要用相近的凑数。\n")
+                append("4) 有更划算或更省事的做法（套装、替代型号、先登录）主动提一句，一句话就够。\n")
+                append("5) 付款、下单、发消息这类不可逆操作，一律停手让主人确认。\n")
                 append("现在：").append(nowText()).append("\n")
                 append("主人指令：${cmd}\n")
                 if (wantSend) append("（主人说了“发送”，能发就发）\n")
