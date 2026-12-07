@@ -797,13 +797,20 @@ class AgentService : Service() {
             val intent = Shopping.parse(cmd, apiKey())
                 ?: return "没听清要买什么，再说一次"
             // 手机壳/钢化膜必须知道机型，否则买回来装不上
+            val knownInfo = MemoryStore.all(this).joinToString("；") { it.text }.take(300)
+            val brief = Understand.brief(apiKey(), cmd, intent.appName, knownInfo)
+            if (brief != null && brief.ask != null) {
+                pendingShopClarify = intent.appName + "|" + brief.query
+                askThenListen(brief.ask)
+                return ""
+            }
             val savedModel = MemoryStore.all(this)
                 .firstOrNull { it.text.startsWith("[偏好] 手机型号") }
                 ?.text?.substringAfter("=")?.trim().orEmpty()
             val isCase = Regex("手机壳|手机套|保护壳|钢化膜").containsMatchIn(intent.query)
             val modelInCmd = Regex("红米|小米|华为|荣耀|iphone|苹果|note|mate|p\\d|k\\d|reno|vivo|oppo|一加|三星|真我")
                 .containsMatchIn(cmd.lowercase())
-            var shopQuery = intent.query
+            var shopQuery = brief?.query ?: intent.query
             // 规格（机型/尺寸/颜色/容量）必须进搜索词，不能只留在 specs 里
             val specPart = intent.specs
                 .replace("包邮", "").replace("旗舰店", "").replace("好评", "")
@@ -816,12 +823,7 @@ class AgentService : Service() {
                 shopQuery = intent.query + " " + savedModel
                 LogBus.log("购物：用记住的机型 " + savedModel)
             }
-            val needsPhoneModel = isCase && !modelInCmd && savedModel.isBlank()
-            if (needsPhoneModel) {
-                pendingShopClarify = intent.appName + "|" + intent.query
-                askThenListen("你手机是什么型号？说一句，比如红米 Note 11，我按机型挑壳")
-                return ""
-            }
+
             // 信息太少（只有一个名词）就先问清楚，不瞎搜
             val bare = intent.query.length <= 4 && intent.specs.isBlank() &&
                 Regex("黑|白|红|蓝|绿|灰|粉|M\\d|\\d+\\s*(mm|cm|码|号)").find(cmd) == null
@@ -840,8 +842,9 @@ class AgentService : Service() {
             val answered = { k: String ->
                 MemoryStore.all(this).any { it.text.startsWith("[建议] " + k) }
             }
-            Advisor.suggest(apiKey(), intent.query, intent.specs, cmd)
-                ?.takeIf { !answered(it.key) }
+            // 配套建议由 Understand 一并给出（同一枚模型调用，不再单独跑规则/额外调用）
+            brief?.suggest?.let { sug -> "suggest" to sug }?.takeIf { (k, sug) -> !answered(k + ":" + sug) }
+                ?.let { (k, sug) -> Advisor.Advice(k + ":" + sug, sug, "要不要顺手买" + sug + "？") }
                 ?.let { adv ->
                 LogBus.log("秘书提醒：" + adv.text)
                 pendingAdviceKey = adv.key
@@ -858,6 +861,7 @@ class AgentService : Service() {
                 visionKey.ifBlank { apiKey() },
                 "买" + shopQuery + "，优先包邮、好评高、7天无理由、旗舰店",
                 intent.specs,
+                select = brief?.select ?: emptyList(),
                 onLook = {
                     val now = System.currentTimeMillis()
                     if (now - lastLookAnnounceAt > 8_000) {

@@ -87,6 +87,7 @@ object Shopping {
         goal: String,
         specs: String,
         maxRounds: Int = 10,
+        select: List<String> = emptyList(),
         onLook: () -> Unit = {},
     ): String {
         val h = HandsService.instance ?: return "无障碍没开"
@@ -183,7 +184,7 @@ object Shopping {
                     LogBus.log("购物视觉：已点进商品，下一轮看详情页")
                 }
                 "add_cart" -> {
-                    selectOptionsThenAdd(h, specs)
+                    selectOptionsThenAdd(h, select.ifEmpty { listOf(specs) })
                     kotlinx.coroutines.delay(2_500)
                     val afterAdd = runCatching { h.dumpText() }.getOrNull().orEmpty()
                     if (afterAdd.contains("已加入") || afterAdd.contains("添加成功") ||
@@ -223,10 +224,9 @@ object Shopping {
      * 详情页加购前必须先选规格：型号、颜色、容量。
      * 找不到就展开「展开其他 N 款」，再点一次。
      */
-    private suspend fun selectOptionsThenAdd(h: HandsService, specs: String) {
-        val wants = Regex("iphone\\s*\\d+\\s*pro(\\s*max)?|红米[^\\s，,]*|小米[^\\s，,]*|华为[^\\s，,]*|" +
-            "荣耀[^\\s，,]*|黑色|白色|透明|深蓝|浅蓝|粉色|灰色|银色")
-            .findAll(specs).map { it.value }.distinct().toList()
+    private suspend fun selectOptionsThenAdd(h: HandsService, wantsRaw: List<String>) {
+        // 选项由 Understand 理解得出，这里只负责点，不再自己解析商品语义
+        val wants = wantsRaw.map { it.trim() }.filter { it.isNotBlank() && it != "null" }
         for (w in wants) {
             if (h.tapByText(w) || h.tapByTextContains(w)) {
                 LogBus.log("购物：选了规格「" + w + "」")
