@@ -749,7 +749,7 @@ class AgentService : Service() {
                 pendingAdviceExtra = adv.extra
                 pendingAdviceApp = intent.appName
                 pendingAdviceQuery = intent.query
-                speak("顺便提醒：" + adv.text)
+                speak(adv.text)
             }
             val err = Shopping.openAndSearch(this, intent)
             if (err != null) return err
@@ -1018,7 +1018,7 @@ class AgentService : Service() {
     }
 
     private suspend fun runAgent(cmd: String, wantSend: Boolean, announceFirst: Boolean = true): Boolean {
-        if (announceFirst) announce("好的，我按你说的办：" + cmd.take(28) + "。每做完一步我念给你听。")
+        if (announceFirst) announce("好，" + cmd.take(24))
         val key = apiKey()
         if (key.isBlank()) {
             speak("请先在设置里填写密钥")

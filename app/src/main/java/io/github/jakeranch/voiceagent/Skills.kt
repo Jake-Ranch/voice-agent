@@ -318,10 +318,10 @@ object Skills {
             }
         }
         LogBus.log("打车页读数：价格=" + (price ?: "-") + " 时间=" + (mins ?: "-"))
-        val sb = StringBuilder("已经到高德打车的页面了")
+        val sb = StringBuilder("到打车页了")
         if (mins != null) sb.append("，预计").append(mins)
         if (price != null) sb.append("，约").append(price)
-        sb.append("。你确认后自己点「呼叫」，我不替你下单。")
+        sb.append("。呼叫你自己点。")
         return sb.toString()
     }
 
