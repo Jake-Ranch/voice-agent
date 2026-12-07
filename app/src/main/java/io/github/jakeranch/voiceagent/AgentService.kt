@@ -323,6 +323,18 @@ class AgentService : Service() {
             speak(if (ok2) "打好了" else "打不进去")
             return
         }
+        // 上一轮在问规格
+        pendingShopClarify?.let { s ->
+            val parts = s.split("|")
+            if (parts.size == 2) {
+                val app = parts[0]
+                val q = parts[1]
+                pendingShopClarify = null
+                handleCommand("在" + app + "买" + q + " " + cmd)
+                return
+            }
+            pendingShopClarify = null
+        }
         // 上一轮在问"有没有实物"
         pendingShopAsk?.let { s ->
             val parts = s.split("|")
@@ -780,6 +792,14 @@ class AgentService : Service() {
         if (Shopping.looksLikeShopping(cmd)) {
             val intent = Shopping.parse(cmd, apiKey())
                 ?: return "没听清要买什么，再说一次"
+            // 信息太少（只有一个名词）就先问清楚，不瞎搜
+            val bare = intent.query.length <= 4 && intent.specs.isBlank() &&
+                Regex("黑|白|红|蓝|绿|灰|粉|M\\d|\\d+\\s*(mm|cm|码|号)").find(cmd) == null
+            if (bare) {
+                pendingShopClarify = intent.appName + "|" + intent.query
+                speak("你要的" + intent.query + "有什么要求吗？比如颜色、规格、价位，说一句我就去搜")
+                return ""
+            }
             // 拍照搜同款必须先问：手边有没有实物？没实物就该按名字搜
             if (intent.cameraFirst && !cmd.contains("拍照搜")) {
                 pendingShopAsk = intent.appName + "|" + intent.query + "|" + intent.specs
@@ -1464,6 +1484,9 @@ class AgentService : Service() {
     /** 目标提醒的冷却时间，避免每次唤醒都念。 */
     @Volatile
     private var lastGoalReminderAt: Long = 0L
+
+    /** 等主人补充规格：app|query。 */
+    @Volatile private var pendingShopClarify: String? = null
 
     /** 等主人回答"有没有实物"：app|query|specs。 */
     @Volatile private var pendingShopAsk: String? = null

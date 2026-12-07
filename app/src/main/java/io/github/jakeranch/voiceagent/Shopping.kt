@@ -55,6 +55,17 @@ object Shopping {
             q = localQuery(cmd)
             LogBus.log("购物：大模型没抽出关键词，本地兜底 -> " + q)
         }
+        // 定语不能丢：原话里的颜色/尺寸/材质，模型没带进 query 就补上
+        val modifiers = Regex("黑色|白色|红色|蓝色|绿色|灰色|粉色|黄色|紫色|棕色|米色|银色|金色|" +
+            "M\\d+|\\d+\\s*(mm|cm|毫米|厘米|寸|码|号)")
+            .findAll(cmd).map { it.value }.toList()
+        if (modifiers.isNotEmpty()) {
+            val missing = modifiers.filter { !q.contains(it) }
+            if (missing.isNotEmpty()) {
+                q = missing.joinToString(" ") + " " + q
+                LogBus.log("购物：补回定语 -> " + q)
+            }
+        }
         if (specs.isBlank()) specs = cmd
         if (q.isBlank()) return null
         return Intent(app.first, app.second, q, cameraFirst, specs, budget)
@@ -86,6 +97,7 @@ object Shopping {
             "tap_item 给商品的图片或标题坐标(0~1)；本屏都不合适就 scroll 往下看；" +
             "已经在详情页且规格合适就 add_cart（只加购物车，绝不付款）；cancel 表示放弃。"
         var scrolls = 0
+        var inDetail = false
         var sameAction = ""
         var sameCount = 0
         repeat(maxRounds) { round ->
@@ -104,7 +116,10 @@ object Shopping {
             onLook()
             val jpeg = h.screenshotJpeg(1080, 70) ?: return "截不到图"
             val forcePick = scrolls >= 2
-            val ask = if (forcePick) {
+            val ask = if (inDetail) {
+                prompt + "\n（你现在在商品详情页：先核对规格/颜色/型号是否与主人要求一致，再看价格；" +
+                    "一致就 add_cart，不一致就 cancel 并说明差在哪。）"
+            } else if (forcePick) {
                 prompt + "\n（重要：已经往下看过两屏了，不许再 scroll，必须从当前屏挑一个最合适的 tap_item。）"
             } else prompt
             val raw = Vision.ask(key, jpeg, ask) ?: return "视觉没有回应"
@@ -115,6 +130,7 @@ object Shopping {
                 kotlinx.coroutines.delay(1_500)
                 return@repeat
             }
+            LogBus.log("购物视觉原始返回：" + raw.take(160))
             val action = obj.optString("action")
             if (action == sameAction) {
                 sameCount++
@@ -147,6 +163,8 @@ object Shopping {
                 "tap_item" -> {
                     h.tapByFraction(x.coerceIn(0.05f, 0.95f), y.coerceIn(0.05f, 0.95f))
                     kotlinx.coroutines.delay(3_000)
+                    inDetail = true
+                    LogBus.log("购物视觉：已点进商品，下一轮看详情页")
                 }
                 "add_cart" -> {
                     // 详情页：先看有没有"加入购物车"，没有就往下滑找
