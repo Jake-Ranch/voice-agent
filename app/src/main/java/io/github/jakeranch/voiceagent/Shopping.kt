@@ -280,6 +280,16 @@ object Shopping {
             ?: return "手机上没装" + it.appName
         runCatching { ctx.startActivity(launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
         kotlinx.coroutines.delay(6_000)
+        // 上次可能停在商品详情/购物车/选规格页：一路返回回到主页再搜，避免残留界面干扰
+        repeat(5) {
+            val dumpNow = runCatching { h.dumpText() }.getOrNull().orEmpty()
+            val atHome = dumpNow.contains("我的淘宝") || dumpNow.contains("推荐") ||
+                (dumpNow.contains("搜索") && !dumpNow.contains("加入购物车"))
+            if (atHome) return@repeat
+            LogBus.log("购物：不在主页，返回一次")
+            h.back()
+            kotlinx.coroutines.delay(1_200)
+        }
         AutoDialog.handle(h)?.let {
             LogBus.log("购物：处理首启弹窗 " + it)
             kotlinx.coroutines.delay(1_500)
