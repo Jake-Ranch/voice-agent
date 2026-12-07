@@ -281,9 +281,12 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
         val enabled = appContext.getSharedPreferences(MainActivity.PREFS, 0)
             .getBoolean("speaker_enabled", true)
         if (!enabled) return
+        // 统一走系统 TTS：本地离线女声只在部分句子成功，会导致同一轮里两种音色。
+        // 需要恢复本地女声时把 use_local_tts 打开即可（下面这行是唯一的开关点）。
         val useLocal = appContext.getSharedPreferences(MainActivity.PREFS, 0)
             .getBoolean("use_local_tts", false)
         if (useLocal && localReady && speakLocal(text)) return
+        LogBus.log("朗读走系统 TTS（本地女声=" + useLocal + "）")
         val t = tts
         if (!isReady || t == null) {
             LogBus.log("没声音（TTS 未就绪）：" + text)
