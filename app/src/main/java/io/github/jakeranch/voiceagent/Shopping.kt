@@ -183,16 +183,15 @@ object Shopping {
                     LogBus.log("购物视觉：已点进商品，下一轮看详情页")
                 }
                 "add_cart" -> {
-                    // 详情页：先看有没有"加入购物车"，没有就往下滑找
-                    for (tryIdx in 0 until 3) {
-                        if (h.tapByText("加入购物车") || h.tapByTextContains("加入购物车")) {
-                            kotlinx.coroutines.delay(2_000)
-                            return "已经加进购物车了，没下单也没付款"
-                        }
-                        h.swipe(0.5f, 0.75f, 0.5f, 0.40f)
-                        kotlinx.coroutines.delay(1_500)
+                    selectOptionsThenAdd(h, specs)
+                    kotlinx.coroutines.delay(2_500)
+                    val afterAdd = runCatching { h.dumpText() }.getOrNull().orEmpty()
+                    if (afterAdd.contains("已加入") || afterAdd.contains("添加成功") ||
+                        afterAdd.contains("购物车") || !afterAdd.contains("加入购物车")
+                    ) {
+                        return "已经加进购物车了（型号/颜色已按你的要求选好），没下单也没付款"
                     }
-                    LogBus.log("购物视觉：详情页没找到「加入购物车」按钮")
+                    LogBus.log("购物视觉：加购后页面没变化，可能还没选型号")
                 }
                 "done" -> return "挑好了，已加购物车"
                 "cancel" -> {
@@ -218,6 +217,41 @@ object Shopping {
         ctx.getSharedPreferences("shop_cache", Context.MODE_PRIVATE).edit()
             .putFloat(key + "_x", p.first).putFloat(key + "_y", p.second).apply()
         LogBus.log("购物：记住坐标 " + key + " = " + p.first + "," + p.second)
+    }
+
+    /**
+     * 详情页加购前必须先选规格：型号、颜色、容量。
+     * 找不到就展开「展开其他 N 款」，再点一次。
+     */
+    private suspend fun selectOptionsThenAdd(h: HandsService, specs: String) {
+        val wants = Regex("iphone\\s*\\d+\\s*pro(\\s*max)?|红米[^\\s，,]*|小米[^\\s，,]*|华为[^\\s，,]*|" +
+            "荣耀[^\\s，,]*|黑色|白色|透明|深蓝|浅蓝|粉色|灰色|银色")
+            .findAll(specs).map { it.value }.distinct().toList()
+        for (w in wants) {
+            if (h.tapByText(w) || h.tapByTextContains(w)) {
+                LogBus.log("购物：选了规格「" + w + "」")
+                kotlinx.coroutines.delay(700)
+            }
+        }
+        // 型号可能被折叠
+        if (h.tapByTextContains("展开其他") || h.tapByTextContains("查看更多")) {
+            LogBus.log("购物：展开了更多型号")
+            kotlinx.coroutines.delay(1_000)
+            for (w in wants) {
+                if (h.tapByText(w) || h.tapByTextContains(w)) {
+                    LogBus.log("购物：展开后选了「" + w + "」")
+                    kotlinx.coroutines.delay(700)
+                }
+            }
+        }
+        for (tryIdx in 0 until 3) {
+            if (h.tapByText("加入购物车") || h.tapByTextContains("加入购物车")) {
+                LogBus.log("购物：点了加入购物车")
+                return
+            }
+            h.swipe(0.5f, 0.75f, 0.5f, 0.40f)
+            kotlinx.coroutines.delay(1_500)
+        }
     }
 
     /** 出错时截一张现场图，存到 files/shots/，方便定位问题。 */
