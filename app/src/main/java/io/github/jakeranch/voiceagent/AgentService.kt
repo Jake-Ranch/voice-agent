@@ -330,6 +330,10 @@ class AgentService : Service() {
                 val app = parts[0]
                 val q = parts[1]
                 pendingShopClarify = null
+                if (q.contains("手机壳") || q.contains("钢化膜")) {
+                    MemoryStore.remember(this, "[偏好] 手机型号 = " + cmd)
+                    LogBus.log("记住手机型号：" + cmd)
+                }
                 handleCommand("在" + app + "买" + q + " " + cmd)
                 return
             }
@@ -793,9 +797,18 @@ class AgentService : Service() {
             val intent = Shopping.parse(cmd, apiKey())
                 ?: return "没听清要买什么，再说一次"
             // 手机壳/钢化膜必须知道机型，否则买回来装不上
-            val needsPhoneModel = Regex("手机壳|手机套|保护壳|钢化膜").containsMatchIn(intent.query) &&
-                !Regex("红米|小米|华为|荣耀|iphone|苹果|note|mate|p\\d|k\\d|reno|vivo|oppo|一加|三星|真我")
-                    .containsMatchIn(cmd.lowercase())
+            val savedModel = MemoryStore.all(this)
+                .firstOrNull { it.text.startsWith("[偏好] 手机型号") }
+                ?.text?.substringAfter("=")?.trim().orEmpty()
+            val isCase = Regex("手机壳|手机套|保护壳|钢化膜").containsMatchIn(intent.query)
+            val modelInCmd = Regex("红米|小米|华为|荣耀|iphone|苹果|note|mate|p\\d|k\\d|reno|vivo|oppo|一加|三星|真我")
+                .containsMatchIn(cmd.lowercase())
+            var shopQuery = intent.query
+            if (isCase && !modelInCmd && savedModel.isNotBlank()) {
+                shopQuery = intent.query + " " + savedModel
+                LogBus.log("购物：用记住的机型 " + savedModel)
+            }
+            val needsPhoneModel = isCase && !modelInCmd && savedModel.isBlank()
             if (needsPhoneModel) {
                 pendingShopClarify = intent.appName + "|" + intent.query
                 askThenListen("你手机是什么型号？说一句，比如红米 Note 11，我按机型挑壳")
@@ -815,7 +828,7 @@ class AgentService : Service() {
                 askThenListen("你手边有这个东西的实物吗？有的话我开拍照搜同款；没有我就按名字搜")
                 return ""
             }
-            announce("去" + intent.appName + "找「" + intent.query + "」")
+            announce("去" + intent.appName + "找「" + shopQuery + "」")
             val answered = { k: String ->
                 MemoryStore.all(this).any { it.text.startsWith("[建议] " + k) }
             }
@@ -827,13 +840,13 @@ class AgentService : Service() {
                 pendingAdviceQuery = intent.query
                 speak(adv.text)
             }
-            val err = Shopping.openAndSearch(this, intent)
+            val err = Shopping.openAndSearch(this, intent.copy(query = shopQuery))
             if (err != null) return err
             val visionKey = getSharedPreferences(MainActivity.PREFS, 0)
                 .getString("zhipu_key", "").orEmpty()
             val res = Shopping.shopByScreenshot(
                 visionKey.ifBlank { apiKey() },
-                "买" + intent.query + "，优先包邮、好评高、7天无理由、旗舰店",
+                "买" + shopQuery + "，优先包邮、好评高、7天无理由、旗舰店",
                 intent.specs,
                 onLook = {
                     val now = System.currentTimeMillis()
