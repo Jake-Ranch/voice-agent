@@ -792,6 +792,15 @@ class AgentService : Service() {
         if (Shopping.looksLikeShopping(cmd)) {
             val intent = Shopping.parse(cmd, apiKey())
                 ?: return "没听清要买什么，再说一次"
+            // 手机壳/钢化膜必须知道机型，否则买回来装不上
+            val needsPhoneModel = Regex("手机壳|手机套|保护壳|钢化膜").containsMatchIn(intent.query) &&
+                !Regex("红米|小米|华为|荣耀|iphone|苹果|note|mate|p\\d|k\\d|reno|vivo|oppo|一加|三星|真我")
+                    .containsMatchIn(cmd.lowercase())
+            if (needsPhoneModel) {
+                pendingShopClarify = intent.appName + "|" + intent.query
+                speak("你手机是什么型号？说一句，比如红米 Note 11，我按机型挑壳")
+                return ""
+            }
             // 信息太少（只有一个名词）就先问清楚，不瞎搜
             val bare = intent.query.length <= 4 && intent.specs.isBlank() &&
                 Regex("黑|白|红|蓝|绿|灰|粉|M\\d|\\d+\\s*(mm|cm|码|号)").find(cmd) == null
@@ -826,7 +835,13 @@ class AgentService : Service() {
                 visionKey.ifBlank { apiKey() },
                 "买" + intent.query + "，优先包邮、好评高、7天无理由、旗舰店",
                 intent.specs,
-                onLook = { speak("现在我将查看屏幕") },
+                onLook = {
+                    val now = System.currentTimeMillis()
+                    if (now - lastLookAnnounceAt > 8_000) {
+                        lastLookAnnounceAt = now
+                        speak("现在我将查看屏幕")
+                    }
+                },
             )
             speak(res)
             // 已经自己说完并执行完了，返回空串让上层别再重复播报
@@ -1375,7 +1390,11 @@ class AgentService : Service() {
             LogBus.log("没有视觉模型密钥，跳过看截图")
             return false
         }
-        speak("现在我将查看屏幕")
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastLookAnnounceAt > 8_000) {
+            lastLookAnnounceAt = nowMs
+            speak("现在我将查看屏幕")
+        }
         val obj = Vision.decide(visionKey, hands, question.ifBlank { cmd }, history) ?: return false
         val cell = obj.optString("cell")
         if (cell.isNotBlank()) {
@@ -1484,6 +1503,9 @@ class AgentService : Service() {
     /** 目标提醒的冷却时间，避免每次唤醒都念。 */
     @Volatile
     private var lastGoalReminderAt: Long = 0L
+
+    /** 上次说"现在我将查看屏幕"的时间，避免连说两遍。 */
+    @Volatile private var lastLookAnnounceAt = 0L
 
     /** 等主人补充规格：app|query。 */
     @Volatile private var pendingShopClarify: String? = null

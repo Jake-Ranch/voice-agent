@@ -98,6 +98,7 @@ object Shopping {
             "已经在详情页且规格合适就 add_cart（只加购物车，绝不付款）；cancel 表示放弃。"
         var scrolls = 0
         var inDetail = false
+        var cancelCount = 0
         var sameAction = ""
         var sameCount = 0
         repeat(maxRounds) { round ->
@@ -179,7 +180,14 @@ object Shopping {
                     LogBus.log("购物视觉：详情页没找到「加入购物车」按钮")
                 }
                 "done" -> return "挑好了，已加购物车"
-                "cancel" -> return "先不买了"
+                "cancel" -> {
+                    cancelCount++
+                    LogBus.log("购物视觉：这一件不合适（" + obj.optString("why").take(30) + "），换一件")
+                    if (cancelCount >= 2) return "看了两件都不合适，先退出来，免得乱买"
+                    h.back()
+                    kotlinx.coroutines.delay(1_500)
+                    inDetail = false
+                }
             }
         }
         return "看了 " + maxRounds + " 屏还没定下来，你帮我看一眼"
