@@ -804,9 +804,9 @@ class AgentService : Service() {
                 .getString("zhipu_key", "").orEmpty()
             val res = Shopping.shopByScreenshot(
                 visionKey.ifBlank { apiKey() },
-                onLook = { speak("现在我将查看屏幕") },
                 "买" + intent.query + "，优先包邮、好评高、7天无理由、旗舰店",
                 intent.specs,
+                onLook = { speak("现在我将查看屏幕") },
             )
             speak(res)
             // 已经自己说完并执行完了，返回空串让上层别再重复播报
