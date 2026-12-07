@@ -304,8 +304,8 @@ object Shopping {
         // 上次可能停在商品详情/购物车/选规格页：一路返回回到主页再搜，避免残留界面干扰
         repeat(5) {
             val dumpNow = runCatching { h.dumpText() }.getOrNull().orEmpty()
-            val atHome = dumpNow.contains("我的淘宝") || dumpNow.contains("推荐") ||
-                (dumpNow.contains("搜索") && !dumpNow.contains("加入购物车"))
+            val atHome = dumpNow.contains("我的淘宝") && !dumpNow.contains("搜宝贝") &&
+                !dumpNow.contains("加入购物车") && !dumpNow.contains("淘工厂")
             if (atHome) return@repeat
             LogBus.log("购物：不在主页，返回一次")
             h.back()
@@ -342,17 +342,33 @@ object Shopping {
         }
 
         // 普通文字搜索：先用记住的坐标（淘宝搜索栏位置固定），再退回按 id
-        val cachedSearch = cachedPoint(ctx, "search", 0.40f, 0.088f)
-        var opened = false
-        h.tapByFraction(cachedSearch.first, cachedSearch.second)
-        kotlinx.coroutines.delay(1_200)
-        opened = h.dumpText().contains("搜宝贝") || h.keyboardReady()
+        var opened = h.tapById("searchEdit") || h.tapByTextContains("搜宝贝")
         if (!opened) {
-            LogBus.log("购物：记住的搜索框坐标没生效，按 id 重定位")
-            opened = h.tapById("searchEdit") || h.tapByTextContains("搜宝贝")
-            if (opened) rememberPoint(ctx, "search", cachedSearch)
-            if (!opened) h.tapByFraction(0.40f, 0.088f)
+            // 按 id 点不到：截图让视觉找顶部搜索框，别用猜的坐标
+            val shot = h.screenshotJpeg(1080, 70)
+            if (shot != null) {
+                val key2 = ctx.getSharedPreferences(MainActivity.PREFS, 0)
+                    .getString("zhipu_key", "").orEmpty()
+                val p = if (key2.isNotBlank()) {
+                    Vision.locate(key2, h, "点击淘宝顶部写着「搜索宝贝」或商品词的长条搜索框", "")
+                } else null
+                if (p != null) {
+                    LogBus.log("购物：视觉定位搜索框 " + p.first + "," + p.second)
+                    h.tapByFraction(p.first, p.second)
+                    rememberPoint(ctx, "search", p)
+                    kotlinx.coroutines.delay(1_500)
+                    opened = h.dumpText().contains("搜宝贝") || h.keyboardReady()
+                }
+            }
         }
+        if (!opened) {
+            LogBus.log("购物：没点进搜索页，直接用记住的坐标兜底")
+            val cached = cachedPoint(ctx, "search", 0.40f, 0.088f)
+            h.tapByFraction(cached.first, cached.second)
+            kotlinx.coroutines.delay(1_500)
+            opened = h.dumpText().contains("搜宝贝") || h.keyboardReady()
+        }
+        LogBus.log("购物：进搜索页=" + opened)
         LogBus.log("购物：点搜索框(按id)=" + opened)
         // 淘宝搜索框有节点（id=searchEdit），SET_TEXT 不依赖键盘；多试几次、每次重点一下
         kotlinx.coroutines.delay(2_500)
