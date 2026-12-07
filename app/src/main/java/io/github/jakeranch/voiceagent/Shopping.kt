@@ -80,7 +80,21 @@ object Shopping {
             "tap_item 给商品的图片或标题坐标(0~1)；本屏都不合适就 scroll 往下看；" +
             "已经在详情页且规格合适就 add_cart（只加购物车，绝不付款）；cancel 表示放弃。"
         var scrolls = 0
+        var sameAction = ""
+        var sameCount = 0
         repeat(maxRounds) { round ->
+            // 卡在拍照/扫码页：不要死等，退出来
+            val pageNow = runCatching { h.dumpText() }.getOrNull().orEmpty()
+            if (pageNow.contains("轻点拍照") || pageNow.contains("扫码") ||
+                pageNow.contains("我拍过的") || pageNow.contains("相册")
+            ) {
+                LogBus.log("购物视觉：卡在拍照页，自动退出")
+                h.back()
+                kotlinx.coroutines.delay(1_200)
+                h.back()
+                kotlinx.coroutines.delay(1_200)
+                return "拍照搜同款卡住了，已经退出来；要么你手动拍一张，要么我改成按名字搜"
+            }
             val jpeg = h.screenshotJpeg(1080, 70) ?: return "截不到图"
             val forcePick = scrolls >= 2
             val ask = if (forcePick) {
@@ -95,6 +109,18 @@ object Shopping {
                 return@repeat
             }
             val action = obj.optString("action")
+            if (action == sameAction) {
+                sameCount++
+                if (sameCount >= 3) {
+                    LogBus.log("购物视觉：同一个动作连续 " + sameCount + " 次，退出重来")
+                    h.back()
+                    kotlinx.coroutines.delay(1_200)
+                    return "看了几屏没定下来，先退出来，别卡在这里"
+                }
+            } else {
+                sameAction = action
+                sameCount = 0
+            }
             val x = obj.optDouble("x", 0.5).toFloat()
             val y = obj.optDouble("y", 0.6).toFloat()
             LogBus.log("购物视觉第 " + (round + 1) + " 轮：" + action + " " + obj.optString("why").take(40))

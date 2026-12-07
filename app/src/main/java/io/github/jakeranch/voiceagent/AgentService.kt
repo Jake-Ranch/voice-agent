@@ -300,6 +300,20 @@ class AgentService : Service() {
             speak(if (ok) "点了" else "点不了")
             return
         }
+        // 万能退路：返回 / 回桌面（卡在任何界面都能用）
+        val hh = HandsService.instance
+        if (cmd.trim() in listOf("返回", "后退", "退回去", "返回上一页", "退出来")) {
+            val ok = hh?.back() ?: false
+            LogBus.log("指令：返回 -> " + ok)
+            speak(if (ok) "退回来了" else "退不了")
+            return
+        }
+        if (cmd.trim() in listOf("回桌面", "回主界面", "回主页", "回主屏")) {
+            val ok = hh?.home() ?: false
+            LogBus.log("指令：回桌面 -> " + ok)
+            speak(if (ok) "回桌面了" else "回不去")
+            return
+        }
         // 调试：直接往当前输入框打字（配合 坐标 命令做自动化）
         cmd.trim().removePrefix("打字").trim().takeIf { cmd.trim().startsWith("打字") }?.let { t ->
             val h = HandsService.instance
