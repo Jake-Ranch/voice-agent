@@ -67,6 +67,57 @@ object Shopping {
         return if (i >= 0 && j > i) s.substring(i, j + 1) else null
     }
 
+    /**
+     * 购物专用：看截图决定下一步——点哪个商品 / 下滑看更多 / 加购物车。
+     * 商品页有文字，普通的控件树流程会走文本、看不到图，所以这里强制用截图。
+     */
+    suspend fun shopByScreenshot(key: String, goal: String, specs: String, maxRounds: Int = 10): String {
+        val h = HandsService.instance ?: return "无障碍没开"
+        if (key.isBlank()) return "没有视觉密钥，看不了商品图"
+        val prompt = "这是淘宝商品页截图。主人的要求：" + goal +
+            "（规格：" + specs.ifBlank { "不限" } + "）。" +
+            "只输出 JSON：{\"action\":\"tap_item|scroll|add_cart|done|cancel\",\"x\":0.5,\"y\":0.6,\"why\":\"一句话\"}。" +
+            "tap_item 给商品的图片或标题坐标(0~1)；本屏都不合适就 scroll 往下看；" +
+            "已经在详情页且规格合适就 add_cart（只加购物车，绝不付款）；cancel 表示放弃。"
+        repeat(maxRounds) { round ->
+            val jpeg = h.screenshotJpeg(1080, 70) ?: return "截不到图"
+            val raw = Vision.ask(key, jpeg, prompt) ?: return "视觉没有回应"
+            val json = raw.substringAfter('{', "").let { if (it.isEmpty()) "" else "{" + it.substringBeforeLast('}') + "}" }
+            val obj = runCatching { org.json.JSONObject(json) }.getOrNull() ?: run {
+                LogBus.log("购物视觉：返回不是 JSON -> " + raw.take(120))
+                h.swipe(0.5f, 0.75f, 0.5f, 0.35f)
+                kotlinx.coroutines.delay(1_500)
+                return@repeat
+            }
+            val action = obj.optString("action")
+            val x = obj.optDouble("x", 0.5).toFloat()
+            val y = obj.optDouble("y", 0.6).toFloat()
+            LogBus.log("购物视觉第 " + (round + 1) + " 轮：" + action + " " + obj.optString("why").take(40))
+            when (action) {
+                "scroll" -> {
+                    h.swipe(0.5f, 0.75f, 0.5f, 0.35f)
+                    kotlinx.coroutines.delay(1_800)
+                }
+                "tap_item" -> {
+                    h.tapByFraction(x.coerceIn(0.05f, 0.95f), y.coerceIn(0.05f, 0.95f))
+                    kotlinx.coroutines.delay(3_000)
+                }
+                "add_cart" -> {
+                    if (h.tapByText("加入购物车") || h.tapByTextContains("加入购物车")) {
+                        kotlinx.coroutines.delay(2_000)
+                        return "已经加进购物车了，没下单也没付款"
+                    }
+                    // 详情页可能需要先选规格：下滑找规格按钮
+                    h.swipe(0.5f, 0.75f, 0.5f, 0.40f)
+                    kotlinx.coroutines.delay(1_500)
+                }
+                "done" -> return "挑好了，已加购物车"
+                "cancel" -> return "先不买了"
+            }
+        }
+        return "看了 " + maxRounds + " 屏还没定下来，你帮我看一眼"
+    }
+
     /** 出错时截一张现场图，存到 files/shots/，方便定位问题。 */
     private fun saveShot(ctx: Context, h: HandsService): java.io.File? = runCatching {
         val bmp = h.screenshotBitmap(1080) ?: return null

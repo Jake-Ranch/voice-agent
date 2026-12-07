@@ -762,14 +762,14 @@ class AgentService : Service() {
             }
             val err = Shopping.openAndSearch(this, intent)
             if (err != null) return err
-            runAgent(
-                "搜索已经做完了，" + intent.appName + "现在停在「" + intent.query + "」的结果页，不要再去找搜索框。" +
-                    "请直接挑商品：规格必须符合" + (intent.specs.ifBlank { "主人说的要求" }) +
-                    "，优先包邮、好评率高、7天无理由、旗舰店或大厂；" +
-                    "进详情确认规格后加入购物车，绝对不要提交订单、不要付款。",
-                false,
-                announceFirst = false,
+            val visionKey = getSharedPreferences(MainActivity.PREFS, 0)
+                .getString("zhipu_key", "").orEmpty()
+            val res = Shopping.shopByScreenshot(
+                visionKey.ifBlank { apiKey() },
+                "买" + intent.query + "，优先包邮、好评高、7天无理由、旗舰店",
+                intent.specs,
             )
+            speak(res)
             // 已经自己说完并执行完了，返回空串让上层别再重复播报
             return ""
         }
