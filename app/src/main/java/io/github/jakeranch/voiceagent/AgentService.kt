@@ -840,7 +840,9 @@ class AgentService : Service() {
             val answered = { k: String ->
                 MemoryStore.all(this).any { it.text.startsWith("[建议] " + k) }
             }
-            Advisor.forQuery(intent.query, intent.specs, answered)?.let { adv ->
+            Advisor.suggest(apiKey(), intent.query, intent.specs, cmd)
+                ?.takeIf { !answered(it.key) }
+                ?.let { adv ->
                 LogBus.log("秘书提醒：" + adv.text)
                 pendingAdviceKey = adv.key
                 pendingAdviceExtra = adv.extra
