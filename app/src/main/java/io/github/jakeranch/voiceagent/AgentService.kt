@@ -1018,7 +1018,7 @@ class AgentService : Service() {
     }
 
     private suspend fun runAgent(cmd: String, wantSend: Boolean, announceFirst: Boolean = true): Boolean {
-        if (announceFirst) announce("好，" + cmd.take(24))
+        if (announceFirst) announce(cmd.take(24))
         val key = apiKey()
         if (key.isBlank()) {
             speak("请先在设置里填写密钥")
