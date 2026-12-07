@@ -804,6 +804,14 @@ class AgentService : Service() {
             val modelInCmd = Regex("红米|小米|华为|荣耀|iphone|苹果|note|mate|p\\d|k\\d|reno|vivo|oppo|一加|三星|真我")
                 .containsMatchIn(cmd.lowercase())
             var shopQuery = intent.query
+            // 规格（机型/尺寸/颜色/容量）必须进搜索词，不能只留在 specs 里
+            val specPart = intent.specs
+                .replace("包邮", "").replace("旗舰店", "").replace("好评", "")
+                .replace("7天无理由", "").replace("大厂", "").trim()
+            if (specPart.isNotBlank() && !shopQuery.contains(specPart)) {
+                shopQuery = shopQuery + " " + specPart
+                LogBus.log("购物：规格并入搜索词 -> " + shopQuery)
+            }
             if (isCase && !modelInCmd && savedModel.isNotBlank()) {
                 shopQuery = intent.query + " " + savedModel
                 LogBus.log("购物：用记住的机型 " + savedModel)
