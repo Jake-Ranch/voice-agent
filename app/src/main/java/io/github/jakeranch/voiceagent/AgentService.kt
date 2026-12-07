@@ -784,7 +784,7 @@ class AgentService : Service() {
         val habitChange = detectHabitChange(cmd)
         if (habitChange != null) {
             pendingHabitChange = habitChange
-            speak("你现在记的是用「" + habitChange.second + "」" + habitChange.first +
+            askThenListen("你现在记的是用「" + habitChange.second + "」" + habitChange.first +
                 "，要改成「" + habitChange.third + "」吗？说是我就改，说不用就保持")
             return ""
         }
@@ -798,7 +798,7 @@ class AgentService : Service() {
                     .containsMatchIn(cmd.lowercase())
             if (needsPhoneModel) {
                 pendingShopClarify = intent.appName + "|" + intent.query
-                speak("你手机是什么型号？说一句，比如红米 Note 11，我按机型挑壳")
+                askThenListen("你手机是什么型号？说一句，比如红米 Note 11，我按机型挑壳")
                 return ""
             }
             // 信息太少（只有一个名词）就先问清楚，不瞎搜
@@ -806,13 +806,13 @@ class AgentService : Service() {
                 Regex("黑|白|红|蓝|绿|灰|粉|M\\d|\\d+\\s*(mm|cm|码|号)").find(cmd) == null
             if (bare) {
                 pendingShopClarify = intent.appName + "|" + intent.query
-                speak("你要的" + intent.query + "有什么要求吗？比如颜色、规格、价位，说一句我就去搜")
+                askThenListen("你要的" + intent.query + "有什么要求吗？比如颜色、规格、价位，说一句我就去搜")
                 return ""
             }
             // 拍照搜同款必须先问：手边有没有实物？没实物就该按名字搜
             if (intent.cameraFirst && !cmd.contains("拍照搜")) {
                 pendingShopAsk = intent.appName + "|" + intent.query + "|" + intent.specs
-                speak("你手边有这个东西的实物吗？有的话我开拍照搜同款；没有我就按名字搜")
+                askThenListen("你手边有这个东西的实物吗？有的话我开拍照搜同款；没有我就按名字搜")
                 return ""
             }
             announce("去" + intent.appName + "找「" + intent.query + "」")
@@ -1503,6 +1503,35 @@ class AgentService : Service() {
     /** 目标提醒的冷却时间，避免每次唤醒都念。 */
     @Volatile
     private var lastGoalReminderAt: Long = 0L
+
+    /**
+     * 问完直接把麦克风打开：主人不用再喊唤醒词。
+     * 说完问题 → 等 TTS 念完 → 开录 → 识别 → 当成新指令处理。
+     */
+    private suspend fun askThenListen(question: String) {
+        ChatBus.agent(question)
+        LogBus.log("追问：" + question)
+        if (::speaker.isInitialized && speaker.isReady) speaker.speak(question) else toast(question)
+        var waited = 0
+        while (::speaker.isInitialized && speaker.isReady && speaker.speaking && waited < 120) {
+            kotlinx.coroutines.delay(150)
+            waited++
+        }
+        StateBus.set(StateBus.State.LISTENING)
+        StateBus.partialText = ""
+        startListeningIndicator()
+        val wav = recordUtterance(maxIdleSeconds = 12, partial = true, silenceOverride = 2_500L)
+        stopListeningIndicator()
+        val ans = wav?.let { LocalAsr.transcribe(it) }?.trim()
+        LogBus.log("追问回答：" + (ans ?: ""))
+        if (ans.isNullOrBlank()) {
+            speak("没听清，再说一次「小悉小悉」")
+            StateBus.set(StateBus.State.IDLE)
+            return
+        }
+        ChatBus.user(ans)
+        handleCommand(ans)
+    }
 
     /** 上次说"现在我将查看屏幕"的时间，避免连说两遍。 */
     @Volatile private var lastLookAnnounceAt = 0L
