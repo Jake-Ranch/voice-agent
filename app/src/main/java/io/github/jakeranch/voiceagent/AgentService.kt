@@ -804,6 +804,7 @@ class AgentService : Service() {
                 .getString("zhipu_key", "").orEmpty()
             val res = Shopping.shopByScreenshot(
                 visionKey.ifBlank { apiKey() },
+                onLook = { speak("现在我将查看屏幕") },
                 "买" + intent.query + "，优先包邮、好评高、7天无理由、旗舰店",
                 intent.specs,
             )
@@ -1347,6 +1348,7 @@ class AgentService : Service() {
             LogBus.log("没有视觉模型密钥，跳过看截图")
             return false
         }
+        speak("现在我将查看屏幕")
         val obj = Vision.decide(visionKey, hands, question.ifBlank { cmd }, history) ?: return false
         val cell = obj.optString("cell")
         if (cell.isNotBlank()) {

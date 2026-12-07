@@ -71,7 +71,13 @@ object Shopping {
      * 购物专用：看截图决定下一步——点哪个商品 / 下滑看更多 / 加购物车。
      * 商品页有文字，普通的控件树流程会走文本、看不到图，所以这里强制用截图。
      */
-    suspend fun shopByScreenshot(key: String, goal: String, specs: String, maxRounds: Int = 10): String {
+    suspend fun shopByScreenshot(
+        key: String,
+        goal: String,
+        specs: String,
+        maxRounds: Int = 10,
+        onLook: () -> Unit = {},
+    ): String {
         val h = HandsService.instance ?: return "无障碍没开"
         if (key.isBlank()) return "没有视觉密钥，看不了商品图"
         val prompt = "这是淘宝商品页截图。主人的要求：" + goal +
@@ -95,6 +101,7 @@ object Shopping {
                 kotlinx.coroutines.delay(1_200)
                 return "拍照搜同款卡住了，已经退出来；要么你手动拍一张，要么我改成按名字搜"
             }
+            onLook()
             val jpeg = h.screenshotJpeg(1080, 70) ?: return "截不到图"
             val forcePick = scrolls >= 2
             val ask = if (forcePick) {
