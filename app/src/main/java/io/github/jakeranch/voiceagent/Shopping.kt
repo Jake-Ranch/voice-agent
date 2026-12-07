@@ -184,7 +184,7 @@ object Shopping {
                     LogBus.log("购物视觉：已点进商品，下一轮看详情页")
                 }
                 "add_cart" -> {
-                    selectOptionsThenAdd(h, select.ifEmpty { listOf(specs) })
+                    selectOptionsThenAdd(h, select.ifEmpty { listOf(specs) }, key)
                     kotlinx.coroutines.delay(2_500)
                     val afterAdd = runCatching { h.dumpText() }.getOrNull().orEmpty()
                     if (afterAdd.contains("已加入") || afterAdd.contains("添加成功") ||
@@ -224,7 +224,7 @@ object Shopping {
      * 详情页加购前必须先选规格：型号、颜色、容量。
      * 找不到就展开「展开其他 N 款」，再点一次。
      */
-    private suspend fun selectOptionsThenAdd(h: HandsService, wantsRaw: List<String>) {
+    private suspend fun selectOptionsThenAdd(h: HandsService, wantsRaw: List<String>, key: String) {
         // 选项由 Understand 理解得出，这里只负责点，不再自己解析商品语义
         val wants = wantsRaw.map { it.trim() }.filter { it.isNotBlank() && it != "null" }
         for (w in wants) {
@@ -244,13 +244,34 @@ object Shopping {
                 }
             }
         }
-        for (tryIdx in 0 until 3) {
+        // 按钮固定在底部，滑走反而更找不到：先按文字点，点不到就用截图定位
+        for (tryIdx in 0 until 2) {
             if (h.tapByText("加入购物车") || h.tapByTextContains("加入购物车")) {
-                LogBus.log("购物：点了加入购物车")
+                LogBus.log("购物：点了加入购物车（文字命中）")
                 return
             }
-            h.swipe(0.5f, 0.75f, 0.5f, 0.40f)
-            kotlinx.coroutines.delay(1_500)
+            kotlinx.coroutines.delay(800)
+        }
+        // 文字点不到：截图让视觉指出按钮位置
+        val jpeg = h.screenshotJpeg(1080, 70)
+        if (jpeg != null) {
+            val ans = Vision.ask(
+                key, jpeg,
+                "这是淘宝商品详情页。底部通常有一个橙色的「加入购物车」按钮。" +
+                    "只输出 JSON：{\"x\":0.5,\"y\":0.94}，x/y 是按钮中心的屏幕比例（0~1）；没有这个按钮就输出 {\"x\":-1}",
+            ).orEmpty()
+            val obj = runCatching {
+                org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
+            }.getOrNull()
+            val vx = obj?.optDouble("x", -1.0) ?: -1.0
+            val vy = obj?.optDouble("y", 0.94) ?: 0.94
+            if (vx >= 0) {
+                LogBus.log("购物：视觉定位加入购物车 " + vx + "," + vy)
+                h.tapByFraction(vx.toFloat().coerceIn(0.05f, 0.95f), vy.toFloat().coerceIn(0.05f, 0.98f))
+                kotlinx.coroutines.delay(2_000)
+                return
+            }
+            LogBus.log("购物：视觉也没找到加入购物车按钮")
         }
     }
 
