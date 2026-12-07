@@ -79,9 +79,14 @@ object Shopping {
             "只输出 JSON：{\"action\":\"tap_item|scroll|add_cart|done|cancel\",\"x\":0.5,\"y\":0.6,\"why\":\"一句话\"}。" +
             "tap_item 给商品的图片或标题坐标(0~1)；本屏都不合适就 scroll 往下看；" +
             "已经在详情页且规格合适就 add_cart（只加购物车，绝不付款）；cancel 表示放弃。"
+        var scrolls = 0
         repeat(maxRounds) { round ->
             val jpeg = h.screenshotJpeg(1080, 70) ?: return "截不到图"
-            val raw = Vision.ask(key, jpeg, prompt) ?: return "视觉没有回应"
+            val forcePick = scrolls >= 2
+            val ask = if (forcePick) {
+                prompt + "\n（重要：已经往下看过两屏了，不许再 scroll，必须从当前屏挑一个最合适的 tap_item。）"
+            } else prompt
+            val raw = Vision.ask(key, jpeg, ask) ?: return "视觉没有回应"
             val json = raw.substringAfter('{', "").let { if (it.isEmpty()) "" else "{" + it.substringBeforeLast('}') + "}" }
             val obj = runCatching { org.json.JSONObject(json) }.getOrNull() ?: run {
                 LogBus.log("购物视觉：返回不是 JSON -> " + raw.take(120))
@@ -95,21 +100,32 @@ object Shopping {
             LogBus.log("购物视觉第 " + (round + 1) + " 轮：" + action + " " + obj.optString("why").take(40))
             when (action) {
                 "scroll" -> {
-                    h.swipe(0.5f, 0.75f, 0.5f, 0.35f)
-                    kotlinx.coroutines.delay(1_800)
+                    if (forcePick) {
+                        // 已经限制过还不让滚，仍要滚就先点第一个商品标题
+                        LogBus.log("购物视觉：不让再滚了，改点第一个商品")
+                        h.tapByFraction(0.55f, 0.42f)
+                        kotlinx.coroutines.delay(2_500)
+                    } else {
+                        scrolls++
+                        h.swipe(0.5f, 0.75f, 0.5f, 0.35f)
+                        kotlinx.coroutines.delay(1_800)
+                    }
                 }
                 "tap_item" -> {
                     h.tapByFraction(x.coerceIn(0.05f, 0.95f), y.coerceIn(0.05f, 0.95f))
                     kotlinx.coroutines.delay(3_000)
                 }
                 "add_cart" -> {
-                    if (h.tapByText("加入购物车") || h.tapByTextContains("加入购物车")) {
-                        kotlinx.coroutines.delay(2_000)
-                        return "已经加进购物车了，没下单也没付款"
+                    // 详情页：先看有没有"加入购物车"，没有就往下滑找
+                    for (tryIdx in 0 until 3) {
+                        if (h.tapByText("加入购物车") || h.tapByTextContains("加入购物车")) {
+                            kotlinx.coroutines.delay(2_000)
+                            return "已经加进购物车了，没下单也没付款"
+                        }
+                        h.swipe(0.5f, 0.75f, 0.5f, 0.40f)
+                        kotlinx.coroutines.delay(1_500)
                     }
-                    // 详情页可能需要先选规格：下滑找规格按钮
-                    h.swipe(0.5f, 0.75f, 0.5f, 0.40f)
-                    kotlinx.coroutines.delay(1_500)
+                    LogBus.log("购物视觉：详情页没找到「加入购物车」按钮")
                 }
                 "done" -> return "挑好了，已加购物车"
                 "cancel" -> return "先不买了"
