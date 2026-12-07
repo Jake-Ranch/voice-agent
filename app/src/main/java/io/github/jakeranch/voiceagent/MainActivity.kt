@@ -35,6 +35,42 @@ import androidx.core.content.ContextCompat
  */
 class MainActivity : Activity() {
 
+    private var setupDialog: AlertDialog? = null
+    private var setupShownFor: String = ""
+
+    /** 每次回到界面都自检一次：缺权限就弹窗并带去设置页，不让用户用着用着才发现。 */
+    override fun onResume() {
+        super.onResume()
+        handler.postDelayed({ checkSetup() }, 600)
+    }
+
+    private fun checkSetup() {
+        if (isFinishing) return
+        val missing = SetupCheck.missing(this)
+        if (missing.isEmpty()) {
+            setupDialog?.dismiss()
+            setupDialog = null
+            setupShownFor = ""
+            return
+        }
+        val signature = missing.joinToString("|") { it.name }
+        if (setupDialog?.isShowing == true && signature == setupShownFor) return
+        setupDialog?.dismiss()
+        setupShownFor = signature
+        val names = missing.joinToString("\n") { item ->
+            if (item.hint.isBlank()) "• " + item.name else "• " + item.name + "\n   （" + item.hint + "）"
+        }
+        setupDialog = AlertDialog.Builder(this)
+            .setTitle("还差 " + missing.size + " 项才能正常用")
+            .setMessage(names + "\n\n点「去开启」会直接跳到对应设置页；开完返回这里会自动检查下一项。")
+            .setPositiveButton("去开启") { _, _ ->
+                runCatching { startActivity(missing.first().intent) }
+            }
+            .setNegativeButton("稍后", null)
+            .setOnDismissListener { setupDialog = null }
+            .show()
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var dot: View
     private lateinit var stateText: TextView
