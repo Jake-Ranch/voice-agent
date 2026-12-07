@@ -205,8 +205,11 @@ object Shopping {
             kotlinx.coroutines.delay(4_000)
             AutoDialog.handle(h)?.let { kotlinx.coroutines.delay(1_000) }
             // 快门：优先文字/id，兜底底部中间
-            if (!(h.tapById("shutter") || h.tapByTextContains("拍摄") || h.tapByTextContains("拍照"))) {
-                h.tapByFraction(0.5f, 0.93f)
+            // 快门：优先文字/资源 id；兜底用实测快门的比例（0.478,0.684 ≈ 516,1641），
+            // 之前写的 (0.5,0.93) 是底部导航栏，永远按不到。
+            if (!(h.tapById("shutter") || h.tapByTextContains("拍摄") || h.tapByText("拍照"))) {
+                LogBus.log("购物：按实测坐标点快门")
+                h.tapByFraction(0.478f, 0.684f)
             }
             kotlinx.coroutines.delay(7_000)
             return null
