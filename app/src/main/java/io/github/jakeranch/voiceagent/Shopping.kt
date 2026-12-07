@@ -40,18 +40,41 @@ object Shopping {
     fun parse(cmd: String, key: String): Intent? {
         val app = appOf(cmd)
         val cameraFirst = cmd.contains("拍照") || cmd.contains("同款") || cmd.contains("扫一扫")
-        if (key.isBlank()) return null
         val schema = "从购物指令里抽取要素，输出 JSON：" +
             "{\"query\":\"要搜的关键词（如 M3螺丝、螺丝盒）\"," +
             "\"specs\":\"规格要求（如 15厘米、M3、包邮）或 null\"," +
             "\"budget\":\"预算或 null\"}"
-        val raw = Brain.extract(key, schema, cmd) ?: return null
-        val obj = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return null
-        val q = obj.optString("query").trim().let { if (it == "null") "" else it }
+        val raw = if (key.isNotBlank()) Brain.extract(key, schema, cmd) else null
+        val json = raw?.let { extractJson(it) }
+        val obj = json?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+        var q = obj?.optString("query")?.trim().orEmpty().let { if (it == "null") "" else it }
+        var specs = obj?.optString("specs")?.trim().orEmpty().let { if (it == "null") "" else it }
+        val budget = obj?.optString("budget")?.trim().orEmpty().let { if (it == "null") "" else it }
+        // 大模型没抽出关键词时，本地规则兜底：别让"说得很清楚"变成"没听清"
+        if (q.isBlank()) {
+            q = localQuery(cmd)
+            LogBus.log("购物：大模型没抽出关键词，本地兜底 -> " + q)
+        }
+        if (specs.isBlank()) specs = cmd
         if (q.isBlank()) return null
-        val specs = obj.optString("specs").trim().let { if (it == "null") "" else it }
-        val budget = obj.optString("budget").trim().let { if (it == "null") "" else it }
         return Intent(app.first, app.second, q, cameraFirst, specs, budget)
+    }
+
+    /** 从模型回复里抠出 JSON（它有时会带解释文字）。 */
+    private fun extractJson(s: String): String? {
+        val i = s.indexOf('{')
+        val j = s.lastIndexOf('}')
+        return if (i >= 0 && j > i) s.substring(i, j + 1) else null
+    }
+
+    /** 本地兜底：去掉 App 名和"帮我买/搜"这类词，剩下的就是商品词。 */
+    private fun localQuery(cmd: String): String {
+        var s = cmd
+        s = s.replace(Regex("帮我在|帮我|给我|麻烦|在淘宝上|在淘宝|淘宝|天猫|京东|拼多多"), " ")
+        s = s.replace(Regex("买|购买|下单|搜一下|搜索|搜|找一下|找"), " ")
+        s = s.replace(Regex("一套|一个|一件|一些|一下|吧"), " ")
+        s = s.replace(Regex("[，。！？,.!?]"), " ")
+        return s.trim().replace(Regex("\\s+"), " ")
     }
 
     /** 打开购物 App，处理首启弹窗，然后搜索（或进入拍照搜同款）。 */

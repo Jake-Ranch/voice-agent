@@ -17,7 +17,8 @@ object Advisor {
 
     private val rules = listOf(
         Rule("螺丝配螺母", "螺母",
-            { q -> q.contains("螺丝") && !q.contains("螺母") && !q.contains("螺丝盒") && !q.contains("套装") },
+            { q -> q.contains("螺丝") && !q.contains("螺丝刀") && !q.contains("批头") && !q.contains("起子") &&
+                !q.contains("螺母") && !q.contains("螺丝盒") && !q.contains("套装") },
             "要不要顺手把配套的螺母也加上？很多人只买螺丝，装的时候才发现没有螺母。"),
         Rule("电线配剥线钳", "剥线钳",
             { q -> (q.contains("电线") || q.contains("导线")) && !q.contains("剥线") },

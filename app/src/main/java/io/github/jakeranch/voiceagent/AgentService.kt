@@ -739,7 +739,7 @@ class AgentService : Service() {
         if (Shopping.looksLikeShopping(cmd)) {
             val intent = Shopping.parse(cmd, apiKey())
                 ?: return "没听清要买什么，再说一次（比如「帮我在淘宝搜 M3 螺丝」）"
-            announce("好的，去" + intent.appName + "找「" + intent.query + "」")
+            announce("去" + intent.appName + "找「" + intent.query + "」")
             val answered = { k: String ->
                 MemoryStore.all(this).any { it.text.startsWith("[建议] " + k) }
             }
