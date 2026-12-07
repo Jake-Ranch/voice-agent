@@ -300,6 +300,15 @@ class AgentService : Service() {
             speak(if (ok) "点了" else "点不了")
             return
         }
+        // 调试：直接往当前输入框打字（配合 坐标 命令做自动化）
+        cmd.trim().removePrefix("打字").trim().takeIf { cmd.trim().startsWith("打字") }?.let { t ->
+            val h = HandsService.instance
+            val ok = h?.typeText(t) ?: false
+            val ok2 = ok || (h?.typeWithoutNode(t) ?: false)
+            LogBus.log("调试打字：$t -> 标准=$ok 兜底=$ok2")
+            speak(if (ok2) "打好了" else "打不进去")
+            return
+        }
         // 上一轮给过秘书建议，这一轮看主人同不同意
         pendingAdviceKey?.let { key ->
             val yes = cmd.contains("要") || cmd.contains("加") || cmd.contains("好") || cmd.contains("可以")
@@ -754,10 +763,10 @@ class AgentService : Service() {
             val err = Shopping.openAndSearch(this, intent)
             if (err != null) return err
             runAgent(
-                "在" + intent.appName + "里完成这次购物：" + cmd +
-                    "。挑选原则：规格必须符合" + (intent.specs.ifBlank { "主人说的要求" }) +
+                "搜索已经做完了，" + intent.appName + "现在停在「" + intent.query + "」的结果页，不要再去找搜索框。" +
+                    "请直接挑商品：规格必须符合" + (intent.specs.ifBlank { "主人说的要求" }) +
                     "，优先包邮、好评率高、7天无理由、旗舰店或大厂；" +
-                    "最后只把商品加入购物车，绝对不要提交订单、不要付款。",
+                    "进详情确认规格后加入购物车，绝对不要提交订单、不要付款。",
                 false,
                 announceFirst = false,
             )

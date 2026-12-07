@@ -252,6 +252,12 @@ class HandsService : AccessibilityService() {
         return if (r.width() > 0 && r.height() > 0) tapAt(r.exactCenterX(), r.exactCenterY()) else false
     }
 
+    /** 键盘是否已经起来（能接受输入）。打字前要等它。 */
+    fun keyboardReady(): Boolean = runCatching {
+        val imm = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        imm?.isAcceptingText == true
+    }.getOrDefault(false)
+
     /** 屏幕尺寸（固定流程里算点击位置用）。 */
     fun screenSize(): Pair<Int, Int> = realScreen()
 

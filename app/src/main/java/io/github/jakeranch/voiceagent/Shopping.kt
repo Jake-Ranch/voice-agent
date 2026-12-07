@@ -67,6 +67,15 @@ object Shopping {
         return if (i >= 0 && j > i) s.substring(i, j + 1) else null
     }
 
+    /** 出错时截一张现场图，存到 files/shots/，方便定位问题。 */
+    private fun saveShot(ctx: Context, h: HandsService): java.io.File? = runCatching {
+        val bmp = h.screenshotBitmap(1080) ?: return null
+        val dir = java.io.File(ctx.filesDir, "shots").apply { mkdirs() }
+        val f = java.io.File(dir, "shop_" + System.currentTimeMillis() + ".png")
+        java.io.FileOutputStream(f).use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, it) }
+        f
+    }.getOrNull()
+
     /** 本地兜底：去掉 App 名和"帮我买/搜"这类词，剩下的就是商品词。 */
     private fun localQuery(cmd: String): String {
         var s = cmd
@@ -110,22 +119,53 @@ object Shopping {
             return null
         }
 
-        // 普通文字搜索：点的是"搜索输入框"，不是右边那个橙色"搜索"按钮
-        h.tapByFraction(0.40f, 0.088f)
-        kotlinx.coroutines.delay(1_500)
-        var typed = h.typeText(it.query) || h.typeWithoutNode(it.query)
-        if (!typed) {
-            // 淘宝搜索框是自绘控件，控件树里没有 EditText：改用剪贴板+长按粘贴
-            LogBus.log("购物：控件树输入不了，改长按粘贴")
-            typed = h.pasteViaMenu(it.query, 0.40f, 0.088f)
-        }
-        if (!typed) {
-            LogBus.log("购物：再试一次，点输入框左半部分")
-            h.tapByFraction(0.28f, 0.088f)
+        // 普通文字搜索：优先按控件 id 点搜索框（不同页面坐标不一样，id 稳定）
+        val opened = h.tapById("searchEdit") || h.tapByTextContains("搜宝贝")
+        if (!opened) h.tapByFraction(0.40f, 0.088f)
+        LogBus.log("购物：点搜索框(按id)=" + opened)
+        // 淘宝搜索框有节点（id=searchEdit），SET_TEXT 不依赖键盘；多试几次、每次重点一下
+        kotlinx.coroutines.delay(2_500)
+        var typedTry = false
+        // 只点一次，然后连续重试打字（再点会把焦点点掉）
+        for (attempt in 1..6) {
+            typedTry = h.typeText(it.query) || h.typeWithoutNode(it.query)
+            LogBus.log("购物：打字第 " + attempt + " 次 -> " + typedTry)
+            if (typedTry) break
             kotlinx.coroutines.delay(1_200)
-            typed = h.typeText(it.query) || h.pasteViaMenu(it.query, 0.28f, 0.088f)
         }
-        if (!typed) return "搜索词没输进去（淘宝搜索框没拿到焦点，或需要启用小悉输入法）"
+        if (!typedTry) {
+            // 还不行就重新点一次输入框再来一轮
+            if (!(h.tapById("searchEdit") || h.tapByTextContains("搜宝贝"))) h.tapByFraction(0.40f, 0.088f)
+            kotlinx.coroutines.delay(2_000)
+            for (attempt in 1..4) {
+                typedTry = h.typeText(it.query) || h.typeWithoutNode(it.query)
+                LogBus.log("购物：重点后打字第 " + attempt + " 次 -> " + typedTry)
+                if (typedTry) break
+                kotlinx.coroutines.delay(1_200)
+            }
+        }
+        var typed = typedTry
+        if (!typed) {
+            // 截屏兜底：存一张现场图，再用视觉找搜索框重试一次
+            LogBus.log("购物：打字失败，走截屏+视觉兜底")
+            val shot = saveShot(ctx, h)
+            val key = ctx.getSharedPreferences(MainActivity.PREFS, 0)
+                .getString("zhipu_key", "").orEmpty()
+            if (key.isNotBlank()) {
+                val p = Vision.locate(key, h, "点击淘宝顶部的搜索输入框（写着商品词或「搜索」的那一条）", "")
+                if (p != null) {
+                    LogBus.log("购物：视觉定位搜索框 " + p.first + "," + p.second)
+                    h.tapByFraction(p.first, p.second)
+                    kotlinx.coroutines.delay(1_500)
+                    typed = h.typeText(it.query) || h.typeWithoutNode(it.query)
+                    LogBus.log("购物：视觉兜底后打字=" + typed)
+                }
+            }
+            if (shot != null) LogBus.log("购物：现场截图 " + shot.absolutePath)
+        }
+        if (!typed) {
+            return "淘宝这个搜索框不接受程序打字（它点了也不弹键盘）。说「拍照搜同款」，我绕开输入框。"
+        }
         h.pressImeEnter()
         kotlinx.coroutines.delay(5_000)
         return null
