@@ -90,6 +90,8 @@ class AgentService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        runCatching { TeachOverlay.hide() }
+        TeachRecorder.cancel()
         runCatching { mediaSession?.release() }
         mediaSession = null
         runCatching { ball?.hide() }
@@ -115,6 +117,32 @@ class AgentService : Service() {
         while (true) {
           try {
             updateNotification()
+            // 示教录完：由主循环开麦问名字（避免和唤醒词监听抢麦克风）
+            if (teachNamePrompt) {
+                teachNamePrompt = false
+                StateBus.set(StateBus.State.LISTENING)
+                StateBus.partialText = ""
+                LogBus.log("示教：请主人说动作名字")
+                if (::speaker.isInitialized && speaker.isReady) speaker.speak("录好了。这个动作叫什么名字？")
+                if (::speaker.isInitialized && speaker.isReady) speaker.awaitIdle(10_000)
+                startListeningIndicator()
+                val nameWav = recordUtterance(maxIdleSeconds = 12, partial = true, silenceOverride = 2_500L)
+                stopListeningIndicator()
+                val name = nameWav?.let { LocalAsr.transcribe(it) }?.trim().orEmpty()
+                StateBus.partialText = ""
+                // 语音没听清时，也支持用打字命名（嘈杂环境/调试）
+                val typedName = textQueue.poll()?.trim().orEmpty()
+                val finalName = typedName.ifBlank { name }
+                if (finalName.isBlank()) {
+                    speak("没听清名字，先留着叫「未命名动作」，以后在示教列表里能看到")
+                } else if (pendingTeachSeq > 0L) {
+                    TeachStore.rename(this, pendingTeachSeq, finalName)
+                    ChatBus.agent("🎓 记住了新动作：" + finalName)
+                    speak("记住了：以后你说「" + finalName + "」，我就照做")
+                }
+                pendingTeachSeq = 0L
+                continue
+            }
             if (triggerPending) {
                 triggerPending = false
                 wakeScreen()
@@ -273,6 +301,21 @@ class AgentService : Service() {
 
     private suspend fun handleCommand(raw: String) {
         val bare = raw.trim().trimEnd('。', '！', '!', ' ', '，', ',')
+        // 示教命名：刚录完，这一句就是动作名字（不再当普通指令解析）
+        if (pendingTeachSeq > 0L) {
+            val id = pendingTeachSeq
+            pendingTeachSeq = 0L
+            val nm = bare.trim()
+            if (nm.isBlank() || nm in listOf("取消", "算了", "不用", "不记了")) {
+                TeachStore.remove(this, id)
+                speak("好，这次不记了")
+            } else {
+                TeachStore.rename(this, id, nm)
+                ChatBus.agent("🎓 记住了新动作：" + nm)
+                speak("记住了：以后你说「" + nm + "」，我就照做")
+            }
+            return
+        }
         // 单说「发送」：把上一次没发的那句补上发送
         if (bare == "发送" || bare == "发出去" || bare == "发出去吧" || bare == "发吧" || bare == "确认发送") {
             val p = pendingCommand
@@ -291,6 +334,21 @@ class AgentService : Service() {
         StateBus.pendingSend = false
         if (cmd.isBlank()) return
         ChatBus.user(raw)
+        // 示教：开始 / 取消 / 语音停止
+        if (isTeachIntent(cmd)) {
+            startTeachWaiting()
+            return
+        }
+        if (teachState == 1 && (cmd.contains("取消") || cmd.contains("算了") || cmd.contains("不用教"))) {
+            TeachOverlay.hide()
+            teachState = 0
+            speak("好，不学这次了")
+            return
+        }
+        if (teachState == 2 && (cmd.contains("停止") || cmd.contains("结束") || cmd == "停")) {
+            onTeachHandle()
+            return
+        }
         // 精确点击（调试/自动化用）：坐标 500 900
         Regex("^坐标[:：]?\\s*(\\d+)\\s*[,， ]\\s*(\\d+)$").find(cmd.trim())?.let { m ->
             val x = m.groupValues[1].toFloat()
@@ -571,6 +629,14 @@ class AgentService : Service() {
         }
         LogBus.log("指令：${cmd}（自动发送=${wantSend}）")
         try {
+            // 先看是不是主人教过的动作名（模糊匹配）
+            TeachStore.find(this, cmd)?.let { taught ->
+                speak("好，我按「" + taught.name + "」做一遍")
+                ChatBus.agent("🎓 回放示教：" + taught.name + "（" + taught.steps.size + " 步）")
+                val res = TeachPlayer.play(this, taught)
+                speak(res)
+                return
+            }
             if (trySkill(cmd, wantSend)) return
             runAgent(cmd, wantSend)
         } catch (t: Throwable) {
@@ -603,6 +669,68 @@ class AgentService : Service() {
         s = s.replace(Regex("[，,]?\\s*(再|然后)?(加|带|附)(上|个|一个)?(一个)?(玫瑰|玫瑰花)(表情|表情包)?"), "🌹")
         s = s.replace(Regex("(加|带|附)(上|个|一个)?(一个)?(玫瑰|玫瑰花)(表情|表情包)"), "🌹")
         return s to send
+    }
+
+    // ───────────────────── 示教 ─────────────────────
+
+    /** 模糊判断"要教我"的说法。 */
+    private fun isTeachIntent(cmd: String): Boolean {
+        val t = cmd.replace(" ", "").trim('。', '！', '!', '，', ',')
+        val keys = listOf(
+            "学我做", "学我操作", "学我", "模仿我", "模仿我的操作", "跟我做", "跟我做一遍",
+            "照我做", "跟着我做", "记录我的操作", "记录我操作", "录我的操作", "录下我的操作",
+            "学习我的操作", "示教", "教我操作", "按我刚才做的",
+        )
+        if (keys.any { t.contains(it) }) return true
+        // 兜底：短句里同时出现"我"和"做/操作"，且带学/模仿/跟/照
+        return t.length <= 14 &&
+            Regex("(学|模仿|跟|照|录).{0,4}我.{0,6}(做|操作|一遍|点|弄)").containsMatchIn(t)
+    }
+
+    /** 说「学我做」之后：亮出双指长按的小把手，先不录任何东西。 */
+    private fun startTeachWaiting() {
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            speak("示教要一个小悬浮窗权限，先在设置里允许「显示在其他应用上层」")
+            return
+        }
+        if (teachState == 2) {
+            speak("现在正在录，先双指长按小把手停下来")
+            return
+        }
+        teachState = 1
+        speak("好。你双指长按屏幕上那个「示教」小把手，我就开始记录；先退出 App、到你想要的地方也行，长按之前我不会录")
+        ChatBus.agent("🎓 示教待开始：双指长按「示教」小把手")
+        val ok = TeachOverlay.show(this) { scope.launch { runCatching { onTeachHandle() } } }
+        if (!ok) {
+            teachState = 0
+            speak("示教小把手没显示出来，检查一下悬浮窗权限")
+        }
+    }
+
+    /** 小把手被双指长按（或轻点）：开始 / 结束录制。 */
+    private suspend fun onTeachHandle() {
+        when (teachState) {
+            1 -> {
+                teachState = 2
+                TeachRecorder.start(this)
+                TeachOverlay.setRecording(true)
+                speak("开始记录了。做完再双指长按这个小把手，我就停")
+                ChatBus.agent("🔴 示教录制中…")
+            }
+            2 -> {
+                val steps = TeachRecorder.stop()
+                TeachOverlay.hide()
+                teachState = 0
+                if (steps.isEmpty()) {
+                    speak("这次没录到动作，再试一次吧")
+                    return
+                }
+                val seq = TeachStore.addDraft(this, steps)
+                pendingTeachSeq = seq.id
+                teachNamePrompt = true
+                ChatBus.agent("🎓 录到 " + steps.size + " 步，等我问名字")
+            }
+        }
     }
 
     // ───────────────────── 固定技能 ─────────────────────
@@ -1638,6 +1766,14 @@ class AgentService : Service() {
 
     /** 等主人回答"有没有实物"：app|query|specs。 */
     @Volatile private var pendingShopAsk: String? = null
+
+    // ───────── 示教 ─────────
+    /** 0=空闲，1=等双指长按开始，2=正在录制 */
+    @Volatile private var teachState = 0
+    /** 录完的草稿 id；下一句就是动作名字 */
+    @Volatile private var pendingTeachSeq = 0L
+    /** 由主循环负责开麦问名字，避免和唤醒词抢麦克风 */
+    @Volatile private var teachNamePrompt = false
 
     /** 秘书建议的待答案：类别、补充关键词、原 App、原查询。 */
     @Volatile private var pendingAdviceKey: String? = null

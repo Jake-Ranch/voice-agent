@@ -65,6 +65,11 @@
             android:screenOrientation="portrait" />
 
         <activity
+            android:name=".TeachActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
+        <activity
             android:name=".WakeActivity"
             android:exported="true"
             android:excludeFromRecents="true"

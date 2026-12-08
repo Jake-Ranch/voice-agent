@@ -320,6 +320,10 @@ class MainActivity : Activity() {
                 .putBoolean("timeline_enabled", true).apply()
             startActivity(Intent(this@MainActivity, TimelineActivity::class.java))
         }.apply { contentDescription = "时间轴" })
+        // 示教动作列表：和时间轴图标并排
+        top.addView(navIcon("🎓") {
+            startActivity(Intent(this@MainActivity, TeachActivity::class.java))
+        }.apply { contentDescription = "示教动作" })
         top.addView(navIcon("⚙️") { openSettings() })
         main.addView(top)
 
@@ -505,6 +509,10 @@ class MainActivity : Activity() {
         settingsContent.addView(Button(this).apply {
             text = "打开时间轴（截屏笔记）"
             setOnClickListener { startActivity(Intent(this@MainActivity, TimelineActivity::class.java)) }
+        })
+        settingsContent.addView(Button(this).apply {
+            text = "示教动作（说「学我做」）"
+            setOnClickListener { startActivity(Intent(this@MainActivity, TeachActivity::class.java)) }
         })
         settingsContent.addView(android.widget.Switch(this).apply {
             text = "自动记录时间轴（截屏 / 拍照）"

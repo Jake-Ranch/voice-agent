@@ -23,6 +23,7 @@ class HandsService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         lastEventAt = System.currentTimeMillis()
+        TeachRecorder.onEvent(event)
     }
 
     override fun onInterrupt() {}
