@@ -135,6 +135,10 @@ class MainActivity : Activity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) !=
             PackageManager.PERMISSION_GRANTED
         ) need.add(Manifest.permission.READ_CONTACTS)
+        if (Build.VERSION.SDK_INT <= 28 && ContextCompat.checkSelfPermission(
+                this, Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
 
         if (need.isEmpty()) {
             continueAuto()
@@ -250,6 +254,10 @@ class MainActivity : Activity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) !=
             PackageManager.PERMISSION_GRANTED
         ) need.add(Manifest.permission.READ_CONTACTS)
+        if (Build.VERSION.SDK_INT <= 28 && ContextCompat.checkSelfPermission(
+                this, Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         if (need.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, need.toTypedArray(), REQ_PERMS)
         }
@@ -306,6 +314,12 @@ class MainActivity : Activity() {
         speakerBtn = navIcon("🔊")
         top.addView(speakerBtn)
         top.addView(navIcon("📋") { logScroll.visibility = if (logScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE })
+        // 时间轴快捷入口：齿轮左边并排；点一下顺手把"自动记录"打开再进去
+        top.addView(navIcon("🕘") {
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean("timeline_enabled", true).apply()
+            startActivity(Intent(this@MainActivity, TimelineActivity::class.java))
+        }.apply { contentDescription = "时间轴" })
         top.addView(navIcon("⚙️") { openSettings() })
         main.addView(top)
 
@@ -491,6 +505,18 @@ class MainActivity : Activity() {
         settingsContent.addView(Button(this).apply {
             text = "打开时间轴（截屏笔记）"
             setOnClickListener { startActivity(Intent(this@MainActivity, TimelineActivity::class.java)) }
+        })
+        settingsContent.addView(android.widget.Switch(this).apply {
+            text = "自动记录时间轴（截屏 / 拍照）"
+            textSize = 14f
+            setPadding(0, pad, 0, 0)
+            isChecked = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean("timeline_enabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean("timeline_enabled", checked).apply()
+                LogBus.log("时间轴记录：" + if (checked) "开" else "关")
+            }
         })
         settingsContent.addView(Button(this).apply {
             text = "导出记忆到文件"

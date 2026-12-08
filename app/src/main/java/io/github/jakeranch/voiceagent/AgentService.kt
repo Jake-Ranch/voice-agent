@@ -1057,30 +1057,45 @@ class AgentService : Service() {
             }
             return answer?.trim()?.take(120)?.ifBlank { "我没看清" } ?: "我没看清，再说一次"
         }
-        // 拍照记录：拍一张，存进时间轴
+        // 拍照记录：拍一张，存相册 + 时间轴（时间轴可在设置里关掉）
         if (cmd.contains("拍照") || cmd.contains("拍一张") || cmd.contains("拍张")) {
             val file = CameraCapture.capture(this) ?: return "拍照失败：" + (CameraCapture.lastError ?: "未知原因")
             val jpeg = runCatching { file.readBytes() }.getOrNull() ?: return "照片读不出来"
             val at = System.currentTimeMillis()
-            NotesStore.saveShot(this, at, jpeg)
-            var summary = "拍了一张照片"
-            val vKey = prefs().getString("zhipu_key", "").orEmpty()
-            if (vKey.isNotBlank()) {
-                val reply = withContext(Dispatchers.IO) {
-                    runCatching {
-                        Vision.ask(vKey, jpeg, "用一句中文（不超过30字）描述这张照片的内容，作为日记标题。只输出 JSON：{\"summary\":\"...\"}")
-                    }.getOrNull()
-                }
-                if (reply != null) {
-                    val body = reply.substringAfter('{', "")
-                    val json = if (body.isEmpty()) "" else "{" + body.substringBeforeLast('}') + "}"
-                    runCatching { JSONObject(json) }.getOrNull()?.optString("summary")
-                        ?.takeIf { it.isNotBlank() }?.let { summary = it }
-                }
+            // 先落系统相册：用户打开相册就能直接看到，比较直观
+            val galleryOk = withContext(Dispatchers.IO) {
+                Gallery.savePhoto(this@AgentService, jpeg, "小悉_" + at + ".jpg")
             }
-            NotesStore.add(this, summary, emptyList(), "notes/shots/$at.jpg")
-            LogBus.log("拍照记录：" + summary)
-            return "拍好了，已经记进时间轴：" + summary
+            val timelineOn = prefs().getBoolean("timeline_enabled", true)
+            var summary = "拍了一张照片"
+            if (timelineOn) {
+                NotesStore.saveShot(this, at, jpeg)
+                val vKey = prefs().getString("zhipu_key", "").orEmpty()
+                if (vKey.isNotBlank()) {
+                    val reply = withContext(Dispatchers.IO) {
+                        runCatching {
+                            Vision.ask(vKey, jpeg, "用一句中文（不超过30字）描述这张照片的内容，作为日记标题。只输出 JSON：{\"summary\":\"...\"}")
+                        }.getOrNull()
+                    }
+                    if (reply != null) {
+                        val body = reply.substringAfter('{', "")
+                        val json = if (body.isEmpty()) "" else "{" + body.substringBeforeLast('}') + "}"
+                        runCatching { JSONObject(json) }.getOrNull()?.optString("summary")
+                            ?.takeIf { it.isNotBlank() }?.let { summary = it }
+                    }
+                }
+                NotesStore.add(this, summary, emptyList(), "notes/shots/$at.jpg")
+                LogBus.log("拍照记录：" + summary)
+            } else {
+                LogBus.log("拍照：时间轴记录已关，只存相册")
+            }
+            return buildString {
+                append("拍好了")
+                if (timelineOn) append("，已经记进时间轴：").append(summary)
+                else append("；时间轴记录关着，这回只存了相册")
+                if (galleryOk) append("；相册里也能看到")
+                else append("；相册没存进去（可能缺存储权限）")
+            }
         }
         // 短信
         Regex("给([^\\s，。]{1,12}?)发短信说(.+)").find(cmd)?.let { m ->
@@ -1905,6 +1920,9 @@ class AgentService : Service() {
 
     /** 截屏 → 视觉总结 → 存进时间轴。返回要说的话。 */
     private suspend fun recordScreenshotNote(): String {
+        if (!prefs().getBoolean("timeline_enabled", true)) {
+            return "时间轴记录关着；要记的话先在设置里打开「自动记录时间轴」"
+        }
         val hands = HandsService.await(5_000) ?: return "无障碍还没开，我截不了屏"
         val jpeg = withContext(Dispatchers.IO) { runCatching { hands.screenshotJpeg() }.getOrNull() }
             ?: return "截图失败"

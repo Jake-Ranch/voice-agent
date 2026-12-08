@@ -79,6 +79,9 @@ object SetupWizard {
         out.add(Item("calendar", "日历（记日程）",
             perm(Manifest.permission.READ_CALENDAR) && perm(Manifest.permission.WRITE_CALENDAR)))
         out.add(Item("contacts", "通讯录（按名字打电话）", perm(Manifest.permission.READ_CONTACTS)))
+        if (Build.VERSION.SDK_INT <= 28) {
+            out.add(Item("storage", "存储（把照片存进相册）", perm(Manifest.permission.WRITE_EXTERNAL_STORAGE)))
+        }
         out.add(Item("a11y", "无障碍服务（动手点屏幕）", a11yEnabled(ctx), manual = true))
         out.add(Item("ime", "小悉输入法（给自绘输入框塞字）", imeEnabled(ctx)))
         out.add(Item("overlay", "悬浮窗（倾听提示/悬浮球）", Settings.canDrawOverlays(ctx)))
@@ -155,9 +158,10 @@ object SetupWizard {
     fun runtimePermsOk(ctx: Context): Boolean {
         fun ok(p: String) = ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
         val notif = Build.VERSION.SDK_INT < 33 || ok("android.permission.POST_NOTIFICATIONS")
+        val storage = Build.VERSION.SDK_INT > 28 || ok(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         return ok(Manifest.permission.RECORD_AUDIO) && ok(Manifest.permission.CAMERA) &&
             ok(Manifest.permission.READ_CALENDAR) && ok(Manifest.permission.WRITE_CALENDAR) &&
-            ok(Manifest.permission.READ_CONTACTS) && notif
+            ok(Manifest.permission.READ_CONTACTS) && notif && storage
     }
 
     /** 电池白名单：MIUI 是「后台配置 → 无限制」，AOSP 是「允许」弹窗。 */
