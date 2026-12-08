@@ -32,6 +32,9 @@ object SetupFlow {
         if (!(h.tapByText("输入法管理") || h.tapByTextContains("输入法管理"))) {
             return "没找到「输入法管理」，请手动开启"
         }
+        h.boundsOfText("输入法管理")?.let {
+            SetupWizard.record(ctx, "输入法", "点「输入法管理」", it.exactCenterX(), it.exactCenterY(), "ok")
+        }
         delay(1_500)
 
         val row = h.boundsOfText("小悉输入法") ?: return "列表里没有「小悉输入法」，请手动开启"
@@ -39,12 +42,19 @@ object SetupFlow {
         // 开关在整行的右侧
         val toggleX = (screenW - 90f).coerceAtLeast(row.right - 40f)
         h.tapAt(toggleX, row.exactCenterY())
+        SetupWizard.record(ctx, "输入法", "点右侧开关", toggleX, row.exactCenterY(), "ok")
         LogBus.log("自动开启输入法：点开关 (" + toggleX + "," + row.exactCenterY() + ")")
         delay(1_200)
 
         // MIUI 会弹「注意：重启后需解锁才能运行此应用」确认框
         if (h.dumpText().contains("注意")) {
-            h.tapByText("确定") || h.tapByTextContains("确定")
+            val ok = h.tapByText("确定") || h.tapByTextContains("确定")
+            h.boundsOfText("确定")?.let {
+                SetupWizard.record(
+                    ctx, "输入法", "弹窗点「确定」", it.exactCenterX(), it.exactCenterY(),
+                    if (ok) "ok" else "fail",
+                )
+            }
             delay(1_200)
         }
         if (!imeEnabled(ctx)) return "没点开，请手动开启"
@@ -55,10 +65,22 @@ object SetupFlow {
             delay(700)
         }
         if (h.tapByText("当前输入法") || h.tapByTextContains("当前输入法")) {
+            h.boundsOfText("当前输入法")?.let {
+                SetupWizard.record(ctx, "输入法", "点「当前输入法」", it.exactCenterX(), it.exactCenterY(), "ok")
+            }
             delay(1_200)
             if (h.tapByText("搜狗输入法小米版") || h.tapByTextContains("搜狗")) {
+                h.boundsOfText("搜狗")?.let {
+                    SetupWizard.record(ctx, "输入法", "切回「搜狗」", it.exactCenterX(), it.exactCenterY(), "ok")
+                }
                 delay(500)
-                h.tapByText("确定") || h.tapByTextContains("确定")
+                val ok = h.tapByText("确定") || h.tapByTextContains("确定")
+                h.boundsOfText("确定")?.let {
+                    SetupWizard.record(
+                        ctx, "输入法", "确认切回", it.exactCenterX(), it.exactCenterY(),
+                        if (ok) "ok" else "fail",
+                    )
+                }
                 delay(800)
             }
         }

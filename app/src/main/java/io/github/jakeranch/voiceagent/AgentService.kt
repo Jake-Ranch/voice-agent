@@ -1151,6 +1151,8 @@ class AgentService : Service() {
         var rollbacks = 0
         // 连续"看截图"次数：视觉模型一直点不动时不能无限循环
         var lookStreak = 0
+        // 完成核验：模型说 done 后最多核实几次，核实不过就继续做
+        var verifyTries = 0
         // 模型自己给的短期计划（像成熟 agent 的 todo）
         var plan = mutableListOf<String>()
         for (step in 1..MAX_STEPS) {
@@ -1198,6 +1200,8 @@ class AgentService : Service() {
                 append("3) 主人给的规格（型号/尺寸/颜色）必须核对，找不到就说明，不要用相近的凑数。\n")
                 append("4) 有更划算或更省事的做法（套装、替代型号、先登录）主动提一句，一句话就够。\n")
                 append("5) 付款、下单、发消息这类不可逆操作，一律停手让主人确认。\n")
+                append("6) 说 done 之前必须确认屏幕上已经出现目标的最终状态：有选规格/确认弹窗、待填选项、还没发出去的内容都算没完成。\n")
+                append("【完成标准】你说 done 后系统会截图核验；拿不出屏幕证据会被打回继续做。\n")
                 append("现在：").append(nowText()).append("\n")
                 append("主人指令：${cmd}\n")
                 if (wantSend) append("（主人说了“发送”，能发就发）\n")
@@ -1303,7 +1307,31 @@ class AgentService : Service() {
                 delay(1_200)
                 continue
             }
-            if (action == "done" || action == "answer") {
+            if (action == "done") {
+                val claim = obj.optString("text").ifBlank { "好了" }
+                verifyTries++
+                // 不直接相信模型：截图/文字证据核验通过才允许退出循环
+                val v = verifyTask(cmd, claim, history.toString(), screen)
+                if (v.done) {
+                    LogBus.log("完成核验通过（" + (if (v.byVision) "视觉" else "文本") + "）：" + v.why)
+                    speak(claim)
+                    return true
+                }
+                LogBus.log("完成核验未通过（" + (if (v.byVision) "视觉" else "文本") + "）：" + v.why)
+                ChatBus.agent("🔎 核验未通过：" + v.why.take(40))
+                if (verifyTries >= MAX_VERIFY_TRIES) {
+                    speak("我做到一半，但没能确认真的完成（" + v.why.take(24) + "）。先停在这里，你看一眼")
+                    return true
+                }
+                history.append(
+                    "步骤" + step + "：你说完成了（" + claim.take(30) + "），但验收没通过：" + v.why +
+                        "。不要结束，继续把目标状态做出来：" +
+                        v.next.ifBlank { "处理掉没完成的弹窗/选项/输入" } + "\n",
+                )
+                delay(700)
+                continue
+            }
+            if (action == "answer") {
                 speak(obj.optString("text").ifBlank { "好了" })
                 return true
             }
@@ -1407,6 +1435,32 @@ class AgentService : Service() {
         return true
     }
 
+    /**
+     * 任务完成核验：优先让视觉模型看截图，没有视觉密钥/没回应再用文本模型看屏幕树。
+     * 这是"能不能终止"的最后一道闸：拿不出屏幕证据就不许退出 ReAct 循环。
+     */
+    private suspend fun verifyTask(
+        goal: String,
+        claim: String,
+        history: String,
+        screen: String,
+    ): Verify.Verdict {
+        val visionKey = prefs().getString("zhipu_key", "").orEmpty()
+        val hands = HandsService.instance
+        if (hands != null && visionKey.isNotBlank()) {
+            val v = withContext(Dispatchers.IO) {
+                Verify.byVision(visionKey, hands, goal, claim, history)
+            }
+            if (v != null) return v
+            LogBus.log("视觉核验没回应，降级为文本核验")
+        }
+        val t = withContext(Dispatchers.IO) {
+            Verify.byText(apiKey(), goal, claim, screen, history)
+        }
+        if (t != null) return t
+        return Verify.Verdict(false, "视觉和文本核验都没回应，无法确认", "再看一眼屏幕，确认目标状态", false)
+    }
+
     /** 截图（带编号网格）+ 视觉模型 → 执行下一步。 */
     private suspend fun lookAndAct(
         key: String, cmd: String, history: String, question: String, screenText: String,
@@ -1431,8 +1485,9 @@ class AgentService : Service() {
             return true
         }
         if (obj.optString("action") == "done") {
-            obj.optString("why").takeIf { it.isNotBlank() }?.let { LogBus.log("视觉：已完成 " + it) }
-            return true
+            obj.optString("why").takeIf { it.isNotBlank() }?.let { LogBus.log("视觉：这一步已完成 " + it) }
+            // 视觉说"完成"只代表这一步不用再点了，不代表整个任务完成；交给文本大脑/核验判断
+            return false
         }
         return false
     }
@@ -2237,6 +2292,9 @@ class AgentService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP = "io.github.jakeranch.voiceagent.STOP"
         private const val MAX_STEPS = 20
+
+        /** done 之后最多核验几次；核验不过就打回循环继续做。 */
+        private const val MAX_VERIFY_TRIES = 2
 
         /** 长期记忆里"习惯"条目的前缀。 */
         private const val HABIT_PREFIX = "[习惯] "

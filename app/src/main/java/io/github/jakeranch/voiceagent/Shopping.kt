@@ -103,6 +103,7 @@ object Shopping {
         var cancelCount = 0
         var sameAction = ""
         var sameCount = 0
+        var addAttempts = 0
         repeat(maxRounds) { round ->
             // 卡在拍照/扫码页：不要死等，退出来
             val pageNow = runCatching { h.dumpText() }.getOrNull().orEmpty()
@@ -184,17 +185,24 @@ object Shopping {
                     LogBus.log("购物视觉：已点进商品，下一轮看详情页")
                 }
                 "add_cart" -> {
-                    selectOptionsThenAdd(h, select.ifEmpty { listOf(specs) }, key)
-                    kotlinx.coroutines.delay(2_500)
-                    val afterAdd = runCatching { h.dumpText() }.getOrNull().orEmpty()
-                    if (afterAdd.contains("已加入") || afterAdd.contains("添加成功") ||
-                        afterAdd.contains("购物车") || !afterAdd.contains("加入购物车")
-                    ) {
-                        return "已经加进购物车了（型号/颜色已按你的要求选好），没下单也没付款"
+                    addAttempts++
+                    LogBus.log("购物：第 " + addAttempts + " 次尝试加入购物车")
+                    val outcome = addToCartVerified(h, key, goal, select.ifEmpty { listOf(specs) })
+                    if (outcome != null) return outcome
+                    if (addAttempts >= 2) {
+                        return "我点了加入购物车，但没能确认真的加进去了（没看到成功提示）。先停下，不再重复点，你看一眼购物车"
                     }
-                    LogBus.log("购物视觉：加购后页面没变化，可能还没选型号")
+                    LogBus.log("购物：加购未确认成功，继续看当前页面")
                 }
-                "done" -> return "挑好了，已加购物车"
+                "done" -> {
+                    // 视觉说"挑好了"不等于已经加进购物车：走同一条核实过的加购流程
+                    addAttempts++
+                    val outcome = addToCartVerified(h, key, goal, select.ifEmpty { listOf(specs) })
+                    if (outcome != null) return outcome
+                    if (addAttempts >= 2) {
+                        return "挑好了，但没能确认加进购物车。先停下，你看一眼购物车"
+                    }
+                }
                 "cancel" -> {
                     cancelCount++
                     LogBus.log("购物视觉：这一件不合适（" + obj.optString("why").take(30) + "），换一件")
@@ -220,41 +228,54 @@ object Shopping {
         LogBus.log("购物：记住坐标 " + key + " = " + p.first + "," + p.second)
     }
 
-    /**
-     * 详情页加购前必须先选规格：型号、颜色、容量。
-     * 找不到就展开「展开其他 N 款」，再点一次。
-     */
-    private suspend fun selectOptionsThenAdd(h: HandsService, wantsRaw: List<String>, key: String) {
-        // 选项由 Understand 理解得出，这里只负责点，不再自己解析商品语义
-        val wants = wantsRaw.map { it.trim() }.filter { it.isNotBlank() && it != "null" }
-        for (w in wants) {
-            if (h.tapByText(w) || h.tapByTextContains(w)) {
-                LogBus.log("购物：选了规格「" + w + "」")
-                kotlinx.coroutines.delay(700)
+    // 淘宝的成功提示有时是 toast（一两秒就消失），轮询抓它，别用页面文字猜
+    private val CART_SUCCESS = listOf(
+        "已加入购物车", "已添加到购物车", "成功加入购物车", "添加成功", "加入成功", "已在购物车",
+    )
+
+    private val SPEC_NOISE = setOf("包邮", "旗舰店", "好评", "7天无理由", "大厂", "正品", "官方")
+
+    /** 选规格浮层：既有「请选择/选择规格」标题，又有确定类按钮。 */
+    private fun skuSheetOpen(h: HandsService): Boolean {
+        val d = runCatching { h.dumpText() }.getOrNull().orEmpty()
+        if (d.isBlank()) return false
+        val titled = d.contains("请选择") || d.contains("选择规格") || d.contains("选择 规格")
+        val actionable = h.hasExactText("确定") || h.hasExactText("完成") ||
+            h.hasExactText("加入购物车")
+        return titled && actionable
+    }
+
+    /** 把模型给的规格拆成可点的候选词（整串 + 单词都试）。 */
+    private fun specCandidates(wants: List<String>): List<String> {
+        val out = LinkedHashSet<String>()
+        for (raw in wants) {
+            val s = raw.trim()
+            if (s.isBlank() || s == "null") continue
+            out.add(s)
+            s.split(Regex("[\\s,，、;；/]+")).forEach { t ->
+                if (t.length >= 2 && t !in SPEC_NOISE) out.add(t)
             }
         }
-        // 型号可能被折叠
-        if (h.tapByTextContains("展开其他") || h.tapByTextContains("查看更多")) {
-            LogBus.log("购物：展开了更多型号")
-            kotlinx.coroutines.delay(1_000)
-            for (w in wants) {
-                if (h.tapByText(w) || h.tapByTextContains(w)) {
-                    LogBus.log("购物：展开后选了「" + w + "」")
-                    kotlinx.coroutines.delay(700)
-                }
-            }
+        return out.toList()
+    }
+
+    private fun specNote(wants: List<String>): String {
+        val v = wants.map { it.trim() }.filter { it.isNotBlank() && it != "null" }
+        return if (v.isEmpty()) "没下单也没付款" else "你说的规格：" + v.joinToString("/") + "；没下单也没付款"
+    }
+
+    private suspend fun tapAddToCart(h: HandsService, key: String): Boolean {
+        if (h.tapExactText("加入购物车")) {
+            LogBus.log("购物：点了加入购物车（文字精确命中）")
+            return true
         }
-        // 按钮固定在底部，滑走反而更找不到：先按文字点，点不到就用截图定位
-        for (tryIdx in 0 until 2) {
-            if (h.tapByText("加入购物车") || h.tapByTextContains("加入购物车")) {
-                LogBus.log("购物：点了加入购物车（文字命中）")
-                return
-            }
-            kotlinx.coroutines.delay(800)
+        if (h.tapByTextContains("加入购物车")) {
+            LogBus.log("购物：点了加入购物车（文字包含）")
+            return true
         }
         // 文字点不到：截图让视觉指出按钮位置
         val jpeg = h.screenshotJpeg(1080, 70)
-        if (jpeg != null) {
+        if (jpeg != null && key.isNotBlank()) {
             val ans = Vision.ask(
                 key, jpeg,
                 "这是淘宝商品详情页。底部通常有一个橙色的「加入购物车」按钮。" +
@@ -268,11 +289,195 @@ object Shopping {
             if (vx >= 0) {
                 LogBus.log("购物：视觉定位加入购物车 " + vx + "," + vy)
                 h.tapByFraction(vx.toFloat().coerceIn(0.05f, 0.95f), vy.toFloat().coerceIn(0.05f, 0.98f))
-                kotlinx.coroutines.delay(2_000)
-                return
+                return true
             }
             LogBus.log("购物：视觉也没找到加入购物车按钮")
         }
+        return false
+    }
+
+    /**
+     * 点“加入购物车”并核实真进去了。
+     * 淘宝常见套路：点加购 → 弹出选规格浮层 → 选完再点一次加购 → 才真的进购物车。
+     * 返回 null 表示还不确定、值得再来一轮；返回非空就是给主人的最终答复。
+     */
+    private suspend fun addToCartVerified(
+        h: HandsService,
+        key: String,
+        goal: String,
+        wantsRaw: List<String>,
+    ): String? {
+        val wants = wantsRaw.map { it.trim() }.filter { it.isNotBlank() && it != "null" }
+        // 屏幕上已经有"已加入购物车"的证据：直接如实说，不再重复点（避免加两件）
+        if (h.waitForAnyText(CART_SUCCESS, 300)) {
+            return "已经加进购物车了（" + specNote(wants) + "）"
+        }
+        // 0) 浮层已经开着（有的商品点规格就会弹）：先选完再确认
+        if (skuSheetOpen(h)) return resolveSkuSheet(h, key, goal, wants)
+        // 详情页上如果已经有规格行，先按文字点一遍（有些商品不用弹层）
+        for (w in specCandidates(wants)) {
+            if (h.tapExactText(w)) {
+                LogBus.log("购物：详情页选了规格「" + w + "」")
+                kotlinx.coroutines.delay(500)
+            }
+        }
+        if (skuSheetOpen(h)) return resolveSkuSheet(h, key, goal, wants)
+        if (!tapAddToCart(h, key)) {
+            return "没找到「加入购物车」按钮，先停在这，你看一下是不是没进商品详情页"
+        }
+        kotlinx.coroutines.delay(900)
+
+        // 1) 先抓成功提示（toast 一闪而过）
+        if (h.waitForAnyText(CART_SUCCESS, 2_500)) {
+            return "已经加进购物车了（" + specNote(wants) + "）"
+        }
+        // 2) 弹出选规格浮层：选规格 → 确定 → 需要时再点一次加购
+        if (skuSheetOpen(h)) return resolveSkuSheet(h, key, goal, wants)
+        // 3) 没有成功提示：打开购物车做实证核对，绝不凭感觉说加好了
+        LogBus.log("购物：加购后没抓到成功提示")
+        return verifyInCart(h, key, goal, wants)
+    }
+
+    /**
+     * 处理选规格浮层：选规格 → 点确定/加入购物车 → 核实。
+     * 浮层里的「加入购物车」本身就是加购，不再重复点商品页按钮（避免加两件）。
+     */
+    private suspend fun resolveSkuSheet(
+        h: HandsService,
+        key: String,
+        goal: String,
+        wants: List<String>,
+    ): String? {
+        LogBus.log("购物：处理选规格浮层")
+        selectSkuSheet(h, key, wants)
+        var confirmTap = ""
+        for (t in listOf("确定", "完成", "加入购物车")) {
+            if (h.tapExactText(t)) {
+                confirmTap = t
+                LogBus.log("购物：浮层点「" + t + "」")
+                break
+            }
+        }
+        if (confirmTap.isBlank()) {
+            val p = Vision.locateText(key, h, "确定", "淘宝选规格弹窗底部")
+            if (p != null) {
+                h.tapByFraction(p.first, p.second)
+                confirmTap = "确定"
+                LogBus.log("购物：视觉定位浮层确认 " + p.first + "," + p.second)
+            }
+        }
+        kotlinx.coroutines.delay(1_800)
+        if (h.waitForAnyText(CART_SUCCESS, 2_500)) {
+            return "已经加进购物车了（" + specNote(wants) + "）"
+        }
+        if (skuSheetOpen(h)) {
+            // 规格还没选完：不假装成功，停下让主人补一句
+            val still = wants.joinToString("/").ifBlank { "还没给" }
+            return "商品要选规格，浮层还没选完（你说的：" + still +
+                "）。先停在这，你说一下要哪个型号/颜色，我再选"
+        }
+        if (confirmTap == "确定" || confirmTap == "完成") {
+            // 浮层只是被确认关掉，商品页还要再点一次加购
+            LogBus.log("购物：浮层确认后回到商品页，再点一次加入购物车")
+            if (tapAddToCart(h, key)) {
+                kotlinx.coroutines.delay(1_200)
+                if (h.waitForAnyText(CART_SUCCESS, 2_500)) {
+                    return "已经加进购物车了（" + specNote(wants) + "）"
+                }
+            }
+        }
+        return verifyInCart(h, key, goal, wants)
+    }
+
+    /** 在选规格浮层里逐个点主人要的规格；文字点不到就用带网格的截图让视觉找。 */
+    private suspend fun selectSkuSheet(h: HandsService, key: String, wants: List<String>) {
+        for (v in specCandidates(wants)) {
+            if (h.tapExactText(v)) {
+                LogBus.log("购物：浮层选「" + v + "」")
+                kotlinx.coroutines.delay(600)
+                continue
+            }
+            if (h.tapByTextContains(v)) {
+                LogBus.log("购物：浮层选含「" + v + "」的选项")
+                kotlinx.coroutines.delay(600)
+                continue
+            }
+            val p = Vision.locateText(key, h, v, "淘宝选规格弹窗")
+            if (p != null) {
+                h.tapByFraction(p.first, p.second)
+                LogBus.log("购物：视觉选「" + v + "」 " + p.first + "," + p.second)
+                kotlinx.coroutines.delay(600)
+            } else {
+                LogBus.log("购物：浮层里没找到规格「" + v + "」")
+            }
+        }
+    }
+
+    /**
+     * 打开购物车，用「文本关键词 + 视觉看列表」核对商品是否真的在里面。
+     * 返回最终答复（成功/失败都如实说），页面停在购物车方便主人自己确认。
+     */
+    private suspend fun verifyInCart(
+        h: HandsService,
+        key: String,
+        goal: String,
+        wants: List<String>,
+    ): String? {
+        LogBus.log("购物：没抓到成功提示，打开购物车核对")
+        var opened = h.tapExactText("购物车") ||
+            h.tapByDescContains("购物车", excludeText = "加入购物车")
+        if (!opened) {
+            val p = Vision.locateText(key, h, "购物车", "淘宝商品详情页底部导航栏，购物车图标")
+            if (p != null) {
+                h.tapByFraction(p.first, p.second)
+                opened = true
+                LogBus.log("购物：视觉定位购物车入口 " + p.first + "," + p.second)
+            }
+        }
+        if (!opened) {
+            return "我点了加入购物车，但没看到成功提示，也没找到购物车入口（可能卡在规格弹窗）。先停在这，你确认一下"
+        }
+        kotlinx.coroutines.delay(2_500)
+        val cart = runCatching { h.dumpText() }.getOrNull().orEmpty()
+        if (cart.isBlank()) return "购物车打不开，我没法确认到底加没加进去。先停在这，你看一眼"
+        val looksCart = cart.contains("全选") || cart.contains("合计") || cart.contains("结算") ||
+            (cart.contains("购物车") && cart.contains("件"))
+        val tokens = specCandidates(listOf(goal) + wants)
+            .filter { it.length >= 2 && it !in SPEC_NOISE }
+        val textHit = tokens.any { cart.contains(it) }
+
+        var visionHit: Boolean? = null
+        var evidence = ""
+        if (key.isNotBlank()) {
+            val jpeg = h.screenshotJpeg(1080, 70)
+            if (jpeg != null) {
+                val ans = Vision.ask(
+                    key, jpeg,
+                    "这是淘宝购物车页面截图。目标商品：" + goal + "。\n" +
+                        "请看购物车里是否真的有这件商品（看商品标题/主图/数量）。\n" +
+                        "只输出 JSON：{\"in_cart\":true 或 false,\"evidence\":\"看到的商品标题或说明\"}",
+                ).orEmpty()
+                val obj = runCatching {
+                    org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
+                }.getOrNull()
+                if (obj != null) {
+                    visionHit = obj.optBoolean("in_cart", false)
+                    evidence = obj.optString("evidence").take(60)
+                }
+                LogBus.log("购物：购物车视觉核对 -> " + visionHit + " " + evidence)
+            }
+        }
+        val inCart = visionHit ?: textHit
+        LogBus.log("购物：购物车页面=" + looksCart + " 文本命中=" + textHit + " 视觉=" + visionHit)
+        if (looksCart && inCart) {
+            return "已经加进购物车了，我在购物车里核对到了（" + specNote(wants) + "）"
+        }
+        if (looksCart && !inCart) {
+            runCatching { h.back() }
+            kotlinx.coroutines.delay(800)
+            return "购物车里没找到这件商品，等于没加成功。我先停下，别重复点，你确认一下规格"
+        }
+        return "我点了加入购物车，但没确认成功（购物车页面没加载出来）。先停在这，你看一眼"
     }
 
     /** 出错时截一张现场图，存到 files/shots/，方便定位问题。 */

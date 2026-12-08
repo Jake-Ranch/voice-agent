@@ -129,6 +129,23 @@ object Vision {
         return parseCell(cell + " " + obj.optString("pos"))
     }
 
+    /**
+     * 带网格截图，让视觉模型找屏幕上的某段文字/某个控件，返回 0~1 坐标。
+     * 用于选规格浮层这种控件树点不到的自绘弹窗。
+     */
+    fun locateText(apiKey: String, hands: HandsService, text: String, context: String = ""): Pair<Float, Float>? {
+        if (apiKey.isBlank() || text.isBlank()) return null
+        val bmp = hands.screenshotBitmap(1080) ?: return null
+        val grid = drawGrid(bmp)
+        val prompt = "这是手机截图，上面画了 8 列(A~H) × 14 行(1~14) 的网格，每格左上角有编号。\n" +
+            (if (context.isNotBlank()) "背景：" + context + "\n" else "") +
+            "请找到写着「" + text + "」的选项/按钮，给出它所在的格子。\n" +
+            "只输出 JSON：{\"cell\":\"C5\",\"why\":\"一句话\"}；确实找不到就输出 {\"cell\":\"\"}"
+        val reply = ask(apiKey, jpeg(grid), prompt) ?: return null
+        LogBus.log("视觉找「" + text + "」：" + reply.replace("\n", " ").take(120))
+        return parseCell(reply)
+    }
+
     /** 发送带网格的截图，返回模型原始回答。 */
     fun ask(apiKey: String, jpeg: ByteArray, prompt: String): String? {
         if (apiKey.isBlank() || jpeg.isEmpty()) return null

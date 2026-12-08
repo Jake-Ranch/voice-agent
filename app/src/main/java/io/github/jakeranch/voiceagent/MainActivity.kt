@@ -37,60 +37,141 @@ class MainActivity : Activity() {
 
     private var setupDialog: AlertDialog? = null
     private var setupShownFor: String = ""
+    /** 一键配置进行中：别让 onResume 反复弹窗打断自动点击。 */
+    @Volatile private var wizardRunning = false
+    /** 只能手动开无障碍：开了之后回到界面自动继续。 */
+    @Volatile private var wizardPending = false
 
     /** 每次回到界面都自检一次：缺权限就弹窗并带去设置页，不让用户用着用着才发现。 */
     override fun onResume() {
         super.onResume()
+        if (wizardPending && SetupWizard.a11yEnabled(this) && !wizardRunning) {
+            wizardPending = false
+            handler.postDelayed({ runWizard() }, 800)
+            return
+        }
         handler.postDelayed({ checkSetup() }, 600)
     }
 
     private fun checkSetup() {
-        if (isFinishing) return
-        val missing = SetupCheck.missing(this)
+        if (isFinishing || wizardRunning) return
+        val items = SetupWizard.status(this)
+        val missing = items.filter { !it.ok }
         if (missing.isEmpty()) {
             setupDialog?.dismiss()
             setupDialog = null
             setupShownFor = ""
             return
         }
-        val signature = missing.joinToString("|") { it.name }
+        val signature = missing.joinToString("|") { it.id }
         if (setupDialog?.isShowing == true && signature == setupShownFor) return
         setupDialog?.dismiss()
         setupShownFor = signature
-        val names = missing.joinToString("\n") { item ->
-            if (item.hint.isBlank()) "• " + item.name else "• " + item.name + "\n   （" + item.hint + "）"
+        val lines = items.joinToString("\n") { item ->
+            (if (item.ok) "✅ " else "❌ ") + item.name +
+                if (!item.ok && item.manual) "（系统只允许手动开这一次）" else ""
         }
-        val imeMissing = missing.any { it.name.contains("输入法") }
+        val a11yMissing = missing.any { it.id == "a11y" }
         val builder = AlertDialog.Builder(this)
-            .setTitle("还差 " + missing.size + " 项才能正常用")
+            .setTitle("权限配置（还差 " + missing.size + " 项）")
             .setMessage(
-                names + "\n\n" +
-                    if (imeMissing) "点「自动开启输入法」我用无障碍去点设置，开完自动把键盘切回搜狗。"
-                    else "点「去开启」会直接跳到对应设置页，开完回来自动检查下一项。",
+                lines + "\n\n" +
+                    if (a11yMissing) {
+                        "点「一键自动配置」：我先带你去开无障碍（这一项系统不让 App 代点）。开完回来，" +
+                            "授权弹窗、输入法、悬浮窗、电池白名单我全自动点掉；每一步的坐标和顺序都记进 " +
+                            "files/setup_steps.jsonl。"
+                    } else {
+                        "点「一键自动配置」：剩下的系统弹窗和设置页我自动点；" +
+                            "每一步的坐标和顺序都记进 files/setup_steps.jsonl。"
+                    },
             )
             .setNegativeButton("稍后", null)
+            .setNeutralButton("查看记录") { _, _ -> showSetupRecord() }
             .setOnDismissListener { setupDialog = null }
-        if (imeMissing) {
-            builder.setPositiveButton("自动开启输入法") { _, _ ->
-                Toast.makeText(this, "正在打开设置…", Toast.LENGTH_SHORT).show()
-                Thread {
-                    val msg = kotlinx.coroutines.runBlocking { SetupFlow.enableIme(this@MainActivity) }
-                    runOnUiThread {
-                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                        setupShownFor = ""
-                        checkSetup()
-                    }
-                }.start()
-            }
-            builder.setNeutralButton("手动去设置") { _, _ ->
-                runCatching { startActivity(Settings.ACTION_INPUT_METHOD_SETTINGS.let { Intent(it) }) }
-            }
-        } else {
-            builder.setPositiveButton("去开启") { _, _ ->
-                runCatching { startActivity(missing.first().intent) }
-            }
-        }
+        builder.setPositiveButton("一键自动配置") { _, _ -> runWizard() }
         setupDialog = builder.show()
+    }
+
+    private fun showSetupRecord() {
+        AlertDialog.Builder(this)
+            .setTitle("自动点击记录（坐标/顺序）")
+            .setMessage(SetupWizard.recordText(this))
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
+    /**
+     * 一键配置：用户点一次之后，能自动的全自动点。
+     * 无障碍本身必须手动开（系统安全限制），开完回来自动继续。
+     */
+    private fun runWizard() {
+        if (wizardRunning) return
+        if (!SetupWizard.a11yEnabled(this)) {
+            wizardPending = true
+            Toast.makeText(this, "先开一次无障碍，开完回来我继续自动配置", Toast.LENGTH_LONG).show()
+            runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            return
+        }
+        wizardRunning = true
+        setupDialog?.dismiss()
+        SetupWizard.clear(this)
+        val need = ArrayList<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
+                this, "android.permission.POST_NOTIFICATIONS",
+            ) != PackageManager.PERMISSION_GRANTED
+        ) need.add("android.permission.POST_NOTIFICATIONS")
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.CAMERA)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALENDAR) !=
+            PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.READ_CALENDAR)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_CALENDAR) !=
+            PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.WRITE_CALENDAR)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.READ_CONTACTS)
+
+        if (need.isEmpty()) {
+            continueAuto()
+            return
+        }
+        // 弹出系统授权框，同时在后台用无障碍把「允许」点掉
+        ActivityCompat.requestPermissions(this, need.toTypedArray(), REQ_PERMS)
+        Thread {
+            val ok = SetupWizard.confirmPermissionDialogs(this@MainActivity, 30_000)
+            runOnUiThread {
+                if (!ok) {
+                    wizardRunning = false
+                    Toast.makeText(this@MainActivity, "还有权限没给：允许后我再试一次", Toast.LENGTH_LONG).show()
+                    setupShownFor = ""
+                    checkSetup()
+                } else {
+                    continueAuto()
+                }
+            }
+        }.start()
+    }
+
+    private fun continueAuto() {
+        Thread {
+            val msg = kotlinx.coroutines.runBlocking {
+                SetupWizard.runAuto(this@MainActivity) { step ->
+                    runOnUiThread { Toast.makeText(this@MainActivity, step, Toast.LENGTH_SHORT).show() }
+                }
+            }
+            runOnUiThread {
+                wizardRunning = false
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                StateBus.set(StateBus.State.IDLE)
+                setupShownFor = ""
+                checkSetup()
+            }
+        }.start()
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -288,9 +369,9 @@ class MainActivity : Activity() {
             }
         })
         settingsContent.addView(Button(this).apply {
-            text = "开启无障碍操作权限"
+            text = "一键配置权限（自动点击 + 坐标记录）"
             setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                runWizard()
             }
         })
         settingsContent.addView(Button(this).apply {

@@ -86,6 +86,27 @@ class RcTest {
             collect(root, sb, 0)
             return sb.toString()
         }
+        if (cmd == "checks") {
+            return listChecks(ui)
+        }
+        if (cmd.startsWith("clickCheck:")) {
+            val idx = cmd.removePrefix("clickCheck:").toIntOrNull() ?: -1
+            return clickCheck(ui, idx)
+        }
+        if (cmd.startsWith("info:")) {
+            return infoAcross(ui, cmd.removePrefix("info:"))
+        }
+        if (cmd.startsWith("tapTextNth:")) {
+            val rest = cmd.removePrefix("tapTextNth:")
+            val parts = rest.split(":", limit = 2)
+            return tapNth(ui, parts.getOrNull(0)?.toIntOrNull() ?: 0, parts.getOrNull(1).orEmpty())
+        }
+        if (cmd.startsWith("find:")) {
+            return findAcross(ui, cmd.removePrefix("find:"))
+        }
+        if (cmd.startsWith("toggle:")) {
+            return toggleAcross(ui, cmd.removePrefix("toggle:"))
+        }
         if (cmd.startsWith("tapText:")) {
             val t = cmd.removePrefix("tapText:")
             val root = ui.rootInActiveWindow ?: return "no-window"
@@ -271,6 +292,138 @@ class RcTest {
             sb.append("\n")
         }
         for (i in 0 until n.childCount) collect(n.getChild(i), sb, d + 1)
+    }
+
+    /** 在所有窗口里按文字/描述找节点并打印详情（部分系统页面只能这样看到）。 */
+    private var checkNodes = ArrayList<AccessibilityNodeInfo>()
+
+    private fun listChecks(ui: UiAutomation): String {
+        checkNodes = ArrayList()
+        fun walk(n: AccessibilityNodeInfo, d: Int) {
+            if (d > 25) return
+            val cls = n.className?.toString().orEmpty()
+            if (n.isCheckable || cls.contains("Switch") || cls.contains("CheckBox")) {
+                checkNodes.add(n)
+                val r = Rect(); n.getBoundsInScreen(r)
+                LogBus.log("CHK " + checkNodes.size + " text=" + n.text + " desc=" + n.contentDescription +
+                    " cls=" + cls + " checked=" + n.isChecked + " click=" + n.isClickable + " " + r)
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it, d + 1) }
+        }
+        for (root in allRoots(ui)) walk(root, 0)
+        val sb = StringBuilder()
+        checkNodes.forEachIndexed { i, n ->
+            val r = Rect(); n.getBoundsInScreen(r)
+            sb.append(i).append(": text=").append(n.text)
+                .append(" desc=").append(n.contentDescription)
+                .append(" checked=").append(n.isChecked)
+                .append(" click=").append(n.isClickable)
+                .append(" ").append(r).append("\n")
+        }
+        return if (sb.isEmpty()) "none" else sb.toString()
+    }
+
+    private fun clickCheck(ui: UiAutomation, idx: Int): String {
+        if (idx !in checkNodes.indices) return "bad-index(${checkNodes.size})"
+        val n = checkNodes[idx]
+        val ok = n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        return "clicked $idx -> $ok"
+    }
+
+    private fun infoAcross(ui: UiAutomation, t: String): String {
+        val sb = StringBuilder()
+        for (root in allRoots(ui)) {
+            val nodes = runCatching { root.findAccessibilityNodeInfosByText(t) }.getOrNull() ?: continue
+            for (n in nodes) {
+                var cur: AccessibilityNodeInfo? = n
+                var level = 0
+                while (cur != null && level < 4) {
+                    val r = Rect(); cur.getBoundsInScreen(r)
+                    sb.append("L").append(level)
+                        .append(" text=").append(cur.text)
+                        .append(" desc=").append(cur.contentDescription)
+                        .append(" class=").append(cur.className)
+                        .append(" click=").append(cur.isClickable)
+                        .append(" checkable=").append(cur.isCheckable)
+                        .append(" checked=").append(cur.isChecked)
+                        .append(" children=").append(cur.childCount)
+                        .append(" ").append(r).append("\n")
+                    cur = cur.parent
+                    level++
+                }
+                sb.append("---\n")
+            }
+        }
+        return if (sb.isEmpty()) "none" else sb.toString()
+    }
+
+    private fun tapNth(ui: UiAutomation, nth: Int, t: String): String {
+        val all = ArrayList<AccessibilityNodeInfo>()
+        for (root in allRoots(ui)) {
+            runCatching { root.findAccessibilityNodeInfosByText(t) }.getOrNull()?.let { all.addAll(it) }
+        }
+        if (nth !in all.indices) return "not-found(${all.size})"
+        var target: AccessibilityNodeInfo? = all[nth]
+        var hop = 0
+        while (target != null && hop < 6) {
+            if (target.isCheckable || target.isClickable) {
+                val r = Rect(); target.getBoundsInScreen(r)
+                val ok = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                return "clicked " + nth + " " + target.text + "/" + target.contentDescription + " " + r + " -> " + ok
+            }
+            target = target.parent
+            hop++
+        }
+        return "no-clickable(" + nth + ")"
+    }
+
+    private fun findAcross(ui: UiAutomation, t: String): String {
+        val sb = StringBuilder()
+        for (root in allRoots(ui)) {
+            val nodes = runCatching { root.findAccessibilityNodeInfosByText(t) }.getOrNull() ?: continue
+            for (n in nodes) {
+                val r = Rect(); n.getBoundsInScreen(r)
+                sb.append("NODE text=").append(n.text)
+                    .append(" desc=").append(n.contentDescription)
+                    .append(" class=").append(n.className)
+                    .append(" click=").append(n.isClickable)
+                    .append(" checkable=").append(n.isCheckable)
+                    .append(" checked=").append(n.isChecked)
+                    .append(" bounds=").append(r).append("\n")
+            }
+        }
+        return if (sb.isEmpty()) "none" else sb.toString()
+    }
+
+    private fun toggleAcross(ui: UiAutomation, t: String): String {
+        for (root in allRoots(ui)) {
+            val nodes = runCatching { root.findAccessibilityNodeInfosByText(t) }.getOrNull() ?: continue
+            for (n in nodes) {
+                var target: AccessibilityNodeInfo? = n
+                var hop = 0
+                while (target != null && hop < 5) {
+                    if (target.isCheckable || target.isClickable) {
+                        val ok = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        return "toggled " + target.text + "/" + target.contentDescription + " -> " + ok
+                    }
+                    target = target.parent
+                    hop++
+                }
+            }
+        }
+        return "not-found"
+    }
+
+    private fun allRoots(ui: UiAutomation): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>()
+        runCatching { ui.rootInActiveWindow?.let { out.add(it) } }
+        runCatching {
+            for (w in ui.windows) {
+                val r = w.root ?: continue
+                if (out.none { it.windowId == w.id }) out.add(r)
+            }
+        }
+        return out
     }
 
     private fun byId(n: AccessibilityNodeInfo?, t: String): AccessibilityNodeInfo? {

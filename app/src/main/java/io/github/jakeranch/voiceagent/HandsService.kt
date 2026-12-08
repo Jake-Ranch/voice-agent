@@ -217,6 +217,74 @@ class HandsService : AccessibilityService() {
         return clickNode(hit[0])
     }
 
+    /**
+     * 只认文字/描述完全相等的节点。
+     * 用途：点「购物车」时绝不能误中「加入购物车」，点「确定」时不能误中「确认订单」。
+     */
+    fun hasExactText(text: String): Boolean {
+        if (text.isBlank()) return false
+        var hit = false
+        fun walk(n: AccessibilityNodeInfo, d: Int) {
+            if (hit || d > 10) return
+            val t = n.text?.toString()?.trim().orEmpty()
+            val c = n.contentDescription?.toString()?.trim().orEmpty()
+            if (n.isVisibleToUser && (t == text || c == text)) { hit = true; return }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it, d + 1) }
+        }
+        roots().forEach { walk(it, 0) }
+        return hit
+    }
+
+    /** 点文字/描述完全相等的节点（找不到就返回 false，不猜近似项）。 */
+    fun tapExactText(text: String): Boolean = tapMatchingExact(text) { it == text }
+
+    private fun tapMatchingExact(text: String, match: (String) -> Boolean): Boolean {
+        if (text.isBlank()) return false
+        val hits = ArrayList<AccessibilityNodeInfo>()
+        fun walk(n: AccessibilityNodeInfo, d: Int) {
+            if (d > 10 || hits.size >= 6) return
+            val t = n.text?.toString()?.trim().orEmpty()
+            val c = n.contentDescription?.toString()?.trim().orEmpty()
+            if (n.isVisibleToUser && (match(t) || match(c))) hits.add(n)
+            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it, d + 1) }
+        }
+        roots().forEach { walk(it, 0) }
+        for (n in hits) if (n.isClickable && clickNode(n)) return true
+        for (n in hits) if (clickNode(n)) return true
+        return false
+    }
+
+    /** 点 contentDescription 包含 fragment 的节点，可排除文字里带 [excludeText] 的项。 */
+    fun tapByDescContains(fragment: String, excludeText: String = ""): Boolean {
+        if (fragment.isBlank()) return false
+        val hits = ArrayList<AccessibilityNodeInfo>()
+        fun walk(n: AccessibilityNodeInfo, d: Int) {
+            if (d > 10 || hits.size >= 8) return
+            val t = n.text?.toString().orEmpty()
+            val c = n.contentDescription?.toString().orEmpty()
+            if (n.isVisibleToUser && c.contains(fragment) && !(excludeText.isNotBlank() && t.contains(excludeText))) {
+                hits.add(n)
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it, d + 1) }
+        }
+        roots().forEach { walk(it, 0) }
+        for (n in hits) if (n.isClickable && clickNode(n)) return true
+        for (n in hits) if (clickNode(n)) return true
+        return false
+    }
+
+    /** 在 timeoutMs 内轮询，屏幕上出现任意一段文字就返回 true（用于抓一闪而过的"已加入购物车"）。 */
+    fun waitForAnyText(any: List<String>, timeoutMs: Long = 3000): Boolean {
+        if (any.isEmpty()) return false
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            val d = dumpText()
+            if (any.any { it.isNotBlank() && d.contains(it) }) return true
+            Thread.sleep(200)
+        }
+        return false
+    }
+
     /** 按资源 id 后缀点击，例如 tapById("send")。 */
     fun tapById(suffix: String): Boolean {
         val root = rootInActiveWindow ?: return false
