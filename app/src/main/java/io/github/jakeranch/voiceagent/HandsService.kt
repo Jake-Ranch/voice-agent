@@ -348,6 +348,39 @@ class HandsService : AccessibilityService() {
         return null
     }
 
+    /**
+     * 找和某段文字同一行的按钮（例如「小悉输入法」那一行的「未启用」开关）。
+     * 比"按屏幕宽度猜右边"可靠：不同 ROM 的按钮位置/行高都不一样。
+     */
+    fun boundsOfTextOnSameRow(label: String, anchor: String): Rect? {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        val all = ArrayList<AccessibilityNodeInfo>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var guard = 0
+        while (queue.isNotEmpty() && guard++ < 4000) {
+            val n = queue.removeFirst()
+            if (n.isVisibleToUser) all.add(n)
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        }
+        val anchorNode = all.firstOrNull { it.text?.toString()?.contains(anchor) == true } ?: return null
+        val ar = Rect(); anchorNode.getBoundsInScreen(ar)
+        var best: Rect? = null
+        var bestDy = Int.MAX_VALUE
+        for (n in all) {
+            val t = n.text?.toString().orEmpty()
+            if (!t.contains(label)) continue
+            val r = Rect(); n.getBoundsInScreen(r)
+            if (r.width() <= 0 || r.height() <= 0) continue
+            val dy = kotlin.math.abs(r.centerY() - ar.centerY())
+            if (dy <= ar.height() && dy < bestDy) {
+                bestDy = dy
+                best = r
+            }
+        }
+        return best
+    }
+
     /** 真实屏幕尺寸（含状态栏/导航栏），不能用 resources.displayMetrics，否则会偏上。 */
     private fun realScreen(): Pair<Int, Int> {
         return try {

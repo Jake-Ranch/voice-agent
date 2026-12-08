@@ -160,7 +160,7 @@ object SetupWizard {
             ok(Manifest.permission.READ_CONTACTS) && notif
     }
 
-    /** 电池白名单：系统弹窗里点「允许」。 */
+    /** 电池白名单：MIUI 是「后台配置 → 无限制」，AOSP 是「允许」弹窗。 */
     fun requestBatteryExemption(ctx: Context): Boolean {
         if (batteryOk(ctx)) return true
         val h = HandsService.instance ?: return false
@@ -170,13 +170,22 @@ object SetupWizard {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             )
         }.onFailure { return false }
-        repeat(6) {
-            Thread.sleep(500)
-            if (tapAnyOf(ctx, "电池白名单", listOf("允许", "确定", "是"))) {
-                Thread.sleep(800)
-                if (batteryOk(ctx)) return true
-            }
+        Thread.sleep(1_600)
+        // MIUI: 点「无限制」这一项
+        val unlimited = h.boundsOfText("无限制")
+        if (unlimited != null) {
+            val ok = h.tapAt(unlimited.exactCenterX(), unlimited.exactCenterY())
+            record(
+                ctx, "电池白名单", "点「无限制」", unlimited.exactCenterX(), unlimited.exactCenterY(),
+                if (ok) "ok" else "fail",
+            )
+            Thread.sleep(1_200)
+        }
+        // AOSP / 其他 ROM：确认弹窗
+        repeat(4) {
             if (batteryOk(ctx)) return true
+            tapAnyOf(ctx, "电池白名单", listOf("允许", "确定", "是"))
+            Thread.sleep(500)
         }
         return batteryOk(ctx)
     }

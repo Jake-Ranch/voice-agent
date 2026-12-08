@@ -39,12 +39,35 @@ object SetupFlow {
 
         val row = h.boundsOfText("小悉输入法") ?: return "列表里没有「小悉输入法」，请手动开启"
         val (screenW, _) = h.screenSize()
-        // 开关在整行的右侧
-        val toggleX = (screenW - 90f).coerceAtLeast(row.right - 40f)
-        h.tapAt(toggleX, row.exactCenterY())
-        SetupWizard.record(ctx, "输入法", "点右侧开关", toggleX, row.exactCenterY(), "ok")
-        LogBus.log("自动开启输入法：点开关 (" + toggleX + "," + row.exactCenterY() + ")")
-        delay(1_200)
+        // 直接找同一行里的「未启用」按钮，比按屏幕宽度猜右边准
+        val btn = h.boundsOfTextOnSameRow("未启用", "小悉输入法")
+            ?: h.boundsOfTextOnSameRow("已启用", "小悉输入法")
+        if (btn != null) {
+            h.tapAt(btn.exactCenterX(), btn.exactCenterY())
+            SetupWizard.record(ctx, "输入法", "点「未启用」开关", btn.exactCenterX(), btn.exactCenterY(), "ok")
+            LogBus.log("自动开启输入法：点开关按钮 (" + btn.exactCenterX() + "," + btn.exactCenterY() + ")")
+        } else {
+            val toggleX = screenW * 0.86f
+            h.tapAt(toggleX, row.exactCenterY())
+            SetupWizard.record(ctx, "输入法", "按行右侧兜底点开关", toggleX, row.exactCenterY(), "ok")
+            LogBus.log("自动开启输入法：按行右侧兜底 (" + toggleX + "," + row.exactCenterY() + ")")
+        }
+        delay(1_300)
+
+        // 第一下没中就先看有没有确认框，不盲目补点（补点可能把刚开的又关掉）
+        if (!imeEnabled(ctx)) {
+            val dump = h.dumpText()
+            if (dump.contains("注意") || dump.contains("确定")) {
+                val ok = h.tapByText("确定") || h.tapByTextContains("确定")
+                h.boundsOfText("确定")?.let {
+                    SetupWizard.record(
+                        ctx, "输入法", "确认弹窗点「确定」", it.exactCenterX(), it.exactCenterY(),
+                        if (ok) "ok" else "fail",
+                    )
+                }
+                delay(1_200)
+            }
+        }
 
         // MIUI 会弹「注意：重启后需解锁才能运行此应用」确认框
         if (h.dumpText().contains("注意")) {
