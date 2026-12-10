@@ -75,8 +75,9 @@ object TeachOverlay {
         val wm0 = app.getSystemService(WindowManager::class.java) ?: return
         handler = main
         val density = app.resources.displayMetrics.density
-        val width = (188 * density).toInt()
-        val height = (78 * density).toInt()
+        // 小一点、像个图标：一个按钮大小
+        val width = (56 * density).toInt()
+        val height = (56 * density).toInt()
         val (sw, sh) = screenSize(app)
         val p = WindowManager.LayoutParams(
             width, height,
@@ -91,8 +92,8 @@ object TeachOverlay {
             y = ((sh - height) / 2).coerceAtLeast(120)
         }
         val tv = TextView(app).apply {
-            text = "示教\n双指长按"
-            textSize = 13f
+            text = "▶"
+            textSize = 22f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
@@ -118,7 +119,8 @@ object TeachOverlay {
         recording = rec
         main.post {
             val tv = view ?: return@post
-            tv.text = if (rec) "● 记录中\n双指长按停止" else "示教\n双指长按"
+            tv.text = if (rec) "■" else "▶"
+            tv.contentDescription = if (rec) "停止示教" else "开始示教"
             (tv.background as? GradientDrawable)?.setColor(
                 if (rec) Color.parseColor("#DCC62828") else Color.parseColor("#CC1F1F1F"),
             )
@@ -177,10 +179,10 @@ object TeachOverlay {
                 handler?.removeCallbacks(twoFingerRunnable)
                 twoDown = false
                 if (ev.actionMasked == MotionEvent.ACTION_UP && !fired && !moved &&
-                    System.currentTimeMillis() - downAt < 400
+                    System.currentTimeMillis() - downAt < 700
                 ) {
                     fired = true
-                    LogBus.log("示教：轻点小把手")
+                    LogBus.log("示教：点了一下小把手（开始/停止）")
                     trigger?.invoke()
                 }
             }
