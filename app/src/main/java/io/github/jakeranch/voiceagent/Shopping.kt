@@ -67,6 +67,12 @@ object Shopping {
             }
         }
         if (specs.isBlank()) specs = cmd
+        // 同义重复（20mm / 20毫米）只留一个，避免搜索词变成「M3螺丝 20mm 十字 20毫米」
+        val mm = Regex("(\\d+)\\s*mm", RegexOption.IGNORE_CASE).find(q)?.groupValues?.get(1)
+        if (mm != null) {
+            q = q.replace(Regex("\\s*" + mm + "\\s*毫米"), "").trim()
+            q = q.replace(Regex("\\s*" + mm + "\\s*cm", RegexOption.IGNORE_CASE), "").trim()
+        }
         if (q.isBlank()) return null
         return Intent(app.first, app.second, q, cameraFirst, specs, budget)
     }
@@ -95,6 +101,8 @@ object Shopping {
         val prompt = "这是淘宝商品页截图。主人的要求：" + goal +
             "（规格：" + specs.ifBlank { "不限" } + "）。" +
             "只输出 JSON：{\"action\":\"tap_item|scroll|add_cart|done|cancel\",\"x\":0.52,\"y\":0.61,\"why\":\"一句话\"}。" +
+            "只输出 JSON：{\"action\":\"tap_item|scroll|add_cart|done|cancel\",\"name\":\"要点的商品标题关键字（照抄图上文字，10~20字）\",\"x\":0.52,\"y\":0.61,\"why\":\"一句话\"}。" +
+            "name 必须给（我们优先按文字点，比坐标准）；实在没有可抄的文字再省略。" +
             "x/y 用 0~1 的比例（屏幕宽/高的百分比，0.5 表示正中），必须是你要点的商品图片位置。" +
             "tap_item 给商品的图片或标题坐标(0~1)；本屏都不合适就 scroll 往下看；" +
             "已经在详情页且规格合适就 add_cart（只加购物车，绝不付款）；cancel 表示放弃。"
@@ -178,11 +186,30 @@ object Shopping {
                     }
                 }
                 "tap_item" -> {
-                    LogBus.log("购物视觉：点商品坐标 " + px + "," + py + "（cell=" + cellStr + "）")
-                    h.tapByFraction(px.coerceIn(0.05f, 0.95f), py.coerceIn(0.05f, 0.95f))
+                    // 优先按模型抄的商品标题点（坐标常常落在两列商品之间的缝里）
+                    val nm = obj.optString("name").trim().let { if (it == "null") "" else it }
+                    val why = obj.optString("why").trim()
+                    val keyword = nm.ifBlank { why }
+                    var tappedItem = false
+                    if (keyword.isNotBlank() && keyword.length in 2..40) {
+                        // 真手势点标题（ACTION_CLICK 对淘宝列表项常返回成功但没反应）
+                        val r = h.boundsOfText(keyword.take(10))
+                        if (r != null) {
+                            h.tapAt(r.exactCenterX(), r.exactCenterY())
+                            tappedItem = true
+                            LogBus.log("购物视觉：按文字点商品「" + keyword.take(20) + "」 " + r.exactCenterX() + "," + r.exactCenterY())
+                        }
+                        if (!tappedItem) tappedItem = h.tapByText(keyword) || h.tapByTextContains(keyword.take(12))
+                    }
+                    if (!tappedItem) {
+                        LogBus.log("购物视觉：点商品坐标 " + px + "," + py + "（cell=" + cellStr + "）")
+                        h.tapByFraction(px.coerceIn(0.05f, 0.95f), py.coerceIn(0.05f, 0.95f))
+                    }
                     kotlinx.coroutines.delay(3_000)
-                    inDetail = true
-                    LogBus.log("购物视觉：已点进商品，下一轮看详情页")
+                    val afterTapNow = runCatching { h.dumpText() }.getOrNull().orEmpty()
+                    inDetail = afterTapNow.contains("加入购物车") || afterTapNow.contains("立即购买") ||
+                        afterTapNow.contains("立即抢购") || afterTapNow.contains("宝贝详情")
+                    LogBus.log("购物视觉：点完是否进了详情页=" + inDetail)
                 }
                 "add_cart" -> {
                     addAttempts++
