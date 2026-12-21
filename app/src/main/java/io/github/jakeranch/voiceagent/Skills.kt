@@ -271,27 +271,52 @@ object Skills {
         }
         uri.append("&dname=").append(java.net.URLEncoder.encode(destName, "UTF-8"))
         if (!h.openUri(uri.toString())) return "高德没打开"
-        delay(4_500)
+        // 等路线页真正加载出来（出现「驾车」「打车」标签）再点；页面没加载完就点，点了个空
+        var pageReady = false
+        var waited = 0
+        while (waited < 15_000) {
+            val d = runCatching { h.dumpText() }.getOrNull().orEmpty()
+            if (d.contains("驾车") && d.contains("打车")) { pageReady = true; break }
+            delay(600)
+            waited += 600
+        }
+        LogBus.log("打车：路线页就绪=" + pageReady + "（等了 " + waited + "ms）")
         if (aborted()) return "已停止"
         val key = visionKey(h)
-        // 找「打车」标签：文字命中 → 横向滑动标签栏再看（高德的出行方式标签可以左右滑）
-        // → 视觉定位。不再用写死坐标（那个坐标会点到顶部的目的地输入框）。
-        var tapped = h.tapByText("打车") || h.tapByTextContains("打车")
-        if (tapped) LogBus.log("打车：点标签命中文字「打车」")
-        var tabSwipes = 0
-        while (!tapped && tabSwipes < 3) {
-            LogBus.log("打车：标签栏里没看到「打车」，横向滑动找（第 " + (tabSwipes + 1) + " 次）")
-            h.swipe(0.85f, 0.30f, 0.15f, 0.30f)
-            delay(1_200)
-            tapped = h.tapByText("打车") || h.tapByTextContains("打车")
-            tabSwipes++
+
+        fun onTaxiPage(): Boolean {
+            val t = runCatching { h.dumpText() }.getOrNull().orEmpty()
+            return t.contains("立即打车") || t.contains("特惠快车") || t.contains("快车") || t.contains("预估")
+        }
+
+        // 点「打车」标签：精确取「打车」二字的节点中心再点（tapByText 是模糊匹配，可能点到「立即打车」之类）
+        var tapped = false
+        var attempts = 0
+        while (!tapped && attempts < 3) {
+            val r = h.boundsOfExactText("打车")
+            if (r != null) {
+                h.tapAt(r.exactCenterX(), r.exactCenterY())
+                LogBus.log("打车：点标签中心 " + r.exactCenterX() + "," + r.exactCenterY())
+                delay(2_000)
+                if (onTaxiPage()) {
+                    tapped = true
+                } else {
+                    LogBus.log("打车：点了之后没切到打车页，重试")
+                }
+            } else {
+                LogBus.log("打车：没看到「打车」标签，横向滑动标签栏找（第 " + (attempts + 1) + " 次）")
+                h.swipe(0.85f, 0.30f, 0.15f, 0.30f)
+                delay(1_200)
+            }
+            attempts++
         }
         if (!tapped && key.isNotBlank()) {
+            // 还没切过去：截图让视觉找「打车」标签
             val shot = h.screenshotJpeg(1080, 70)
             if (shot != null) {
                 val ans = Vision.ask(
                     key, shot,
-                    "这是高德地图的路线方案页面。页面上有一排出行方式标签（驾车、公交、打车、步行、骑行等）。" +
+                    "这是高德地图的页面。页面顶部有一排出行方式标签（驾车、打车、顺风车、公共交通等）。" +
                         "只输出 JSON：{\"x\":0.6,\"y\":0.3}（「打车」标签中心的屏幕比例，0~1）；" +
                         "如果当前屏幕没有「打车」标签，就输出 {\"x\":-1,\"y\":-1}",
                 ).orEmpty()
@@ -303,29 +328,15 @@ object Skills {
                 if (vx >= 0 && vy >= 0) {
                     LogBus.log("打车：视觉定位「打车」标签 " + vx + "," + vy)
                     h.tapByFraction(vx.toFloat().coerceIn(0.05f, 0.95f), vy.toFloat().coerceIn(0.05f, 0.95f))
-                    tapped = true
+                    delay(2_000)
+                    tapped = onTaxiPage()
                 }
             }
         }
         if (!tapped) {
-            return "高德路线页里没找到「打车」标签（可能在高德的别的页面），你手动点一下打车标签我再读数"
+            return "没切到打车页（可能还在路线页），你手动点一下打车标签我再读数"
         }
-        delay(3_000)
-        val afterTap = h.dumpText()
-        if (!afterTap.contains("立即打车") &&
-            (afterTap.contains("租车") || afterTap.contains("租一辆") || afterTap.contains("日租"))
-        ) {
-            LogBus.log("打车：点到租车页了，返回重来")
-            h.back()
-            delay(1_500)
-            if (!(h.tapByText("打车") || h.tapByTextContains("打车"))) {
-                h.swipe(0.85f, 0.30f, 0.15f, 0.30f)
-                delay(1_200)
-                h.tapByText("打车") || h.tapByTextContains("打车")
-            }
-            delay(2_500)
-        }
-        delay(4_000)
+        delay(2_000)
         var price: String? = null
         var mins: String? = null
         val dump = h.dumpText()

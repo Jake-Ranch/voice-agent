@@ -516,7 +516,10 @@ object Shopping {
                 kotlinx.coroutines.delay(2_500)
             }
             val dumpNow = runCatching { h.dumpText() }.getOrNull().orEmpty()
-            val atHome = dumpNow.contains("我的淘宝") && !dumpNow.contains("搜宝贝") &&
+            // 「淘工厂」是淘宝主页才有的图标（不是“不在主页”的标志，之前写反过一次）；
+            // 搜索结果页、详情页底部也有「我的淘宝」，所以必须同时认主页专属标志
+            val homeMark = dumpNow.contains("淘工厂") || (dumpNow.contains("推荐") && dumpNow.contains("关注"))
+            val atHome = dumpNow.contains("我的淘宝") && homeMark && !dumpNow.contains("搜宝贝") &&
                 !dumpNow.contains("加入购物车") && !dumpNow.contains("立即购买") &&
                 !dumpNow.contains("确认订单")
             if (atHome) break
@@ -559,6 +562,19 @@ object Shopping {
         // 搜索页里才是 searchEdit），逐个试，点完立刻验证有没有进搜索页
         var opened = false
         for (barId in listOf("search_bar_container", "search_view", "searchEdit")) {
+            // 先取节点中心做坐标点击（ACTION_CLICK 对淘宝自绘搜索栏有时无效）
+            val c = h.centerOfId(barId)
+            if (c != null) {
+                h.tapAt(c.first, c.second)
+                LogBus.log("购物：点搜索栏 " + barId + " 中心 " + c.first + "," + c.second)
+                kotlinx.coroutines.delay(1_500)
+                if (h.dumpText().contains("搜宝贝") || h.keyboardReady()) {
+                    opened = true
+                    val (sw0, sh0) = h.screenSize()
+                    rememberPoint(ctx, "search", (c.first / sw0) to (c.second / sh0))
+                    break
+                }
+            }
             if (h.tapById(barId)) {
                 kotlinx.coroutines.delay(1_500)
                 if (h.dumpText().contains("搜宝贝") || h.keyboardReady()) {
@@ -589,7 +605,8 @@ object Shopping {
         }
         if (!opened) {
             LogBus.log("购物：没点进搜索页，直接用记住的坐标兜底")
-            val cached = cachedPoint(ctx, "search", 0.40f, 0.088f)
+            // 实测：搜索栏中心大约 (0.46, 0.113)（1080 宽屏 = 497,271）；0.40/0.088 偏高，点在边缘上打不开
+            val cached = cachedPoint(ctx, "search", 0.46f, 0.113f)
             h.tapByFraction(cached.first, cached.second)
             kotlinx.coroutines.delay(1_500)
             opened = h.dumpText().contains("搜宝贝") || h.keyboardReady()

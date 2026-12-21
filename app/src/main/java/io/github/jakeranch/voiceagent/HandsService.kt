@@ -106,7 +106,7 @@ class HandsService : AccessibilityService() {
     }
 
     private fun collect(node: AccessibilityNodeInfo, sb: StringBuilder, depth: Int) {
-        if (depth > 10 || sb.length > 6000) return
+        if (depth > 25 || sb.length > 12000) return
         val text = node.text?.toString()?.trim()?.replace('\n', ' ')
         val desc = node.contentDescription?.toString()?.trim()?.replace('\n', ' ')
         val id = node.viewIdResourceName?.substringAfterLast('/').orEmpty()
@@ -380,6 +380,34 @@ class HandsService : AccessibilityService() {
             }
         }
         return best
+    }
+
+    /** 按资源 id 找节点，返回它的中心坐标（像素）。用来对自绘容器做坐标点击。 */
+    fun centerOfId(suffix: String): Pair<Float, Float>? {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        val n = runCatching { findById(root, suffix) }.getOrNull() ?: return null
+        val r = Rect(); n.getBoundsInScreen(r)
+        if (r.width() <= 0 || r.height() <= 0) return null
+        return r.exactCenterX() to r.exactCenterY()
+    }
+
+    /** 找到文字完全相等的节点，返回它的屏幕范围（比 contains 更准：避免「打车」点到「立即打车」等）。 */
+    fun boundsOfExactText(text: String): Rect? {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+        queue.add(root)
+        var guard = 0
+        while (queue.isNotEmpty() && guard++ < 4000) {
+            val n = queue.removeFirst()
+            val t = n.text?.toString()?.trim().orEmpty()
+            if (t == text && n.isVisibleToUser) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.width() > 0 && r.height() > 0) return r
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        }
+        return null
     }
 
     /** 真实屏幕尺寸（含状态栏/导航栏），不能用 resources.displayMetrics，否则会偏上。 */
