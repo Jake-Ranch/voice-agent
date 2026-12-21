@@ -280,8 +280,10 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
         val enabled = appContext.getSharedPreferences(MainActivity.PREFS, 0)
             .getBoolean("speaker_enabled", true)
         if (!enabled) return
-        // 只用系统 TTS 的唯一引擎，本地离线女声不再参与（保证全程一种音色）
-        LogBus.log("朗读：系统 TTS 唯一引擎")
+        // 用内置的本地离线女声（melo，sid=4）——全程同一种音色；
+        // 只有本地模型没加载成功时才退回系统 TTS。
+        if (localReady && speakLocal(text)) return
+        LogBus.log("朗读：本地女声不可用，退回系统 TTS")
         val t = tts
         if (!isReady || t == null) {
             LogBus.log("没声音（TTS 未就绪）：" + text)
