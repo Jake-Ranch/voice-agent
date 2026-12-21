@@ -264,12 +264,13 @@ object Skills {
     suspend fun taxiPreview(destName: String): String? {
         val h = hands() ?: return "无障碍服务没开"
         val known = Place.lookup(destName)
+        val canon = Place.canonical(destName)
         val uri = StringBuilder("androidamap://route/plan/?sourceApplication=voiceagent&dev=0&t=0")
         uri.append("&sname=").append(java.net.URLEncoder.encode("我的位置", "UTF-8"))
         if (known != null) {
             uri.append("&dlat=").append(known.first).append("&dlon=").append(known.second)
         }
-        uri.append("&dname=").append(java.net.URLEncoder.encode(destName, "UTF-8"))
+        uri.append("&dname=").append(java.net.URLEncoder.encode(canon?.first ?: destName, "UTF-8"))
         if (!h.openUri(uri.toString())) return "高德没打开"
         // 等路线页真正加载出来（出现「驾车」「打车」标签）再点；页面没加载完就点，点了个空
         var pageReady = false
@@ -536,33 +537,127 @@ object Skills {
         return sb.toString()
     }
 
-    /** 打开高德/地图查公交路线，读屏读出预计时间。 */
-    suspend fun transitMinutes(destName: String, destLat: Double?, destLon: Double?): String? {
+    /** 出行方式：drive 驾车 / transit 公交地铁 / walk 步行 / bike 骑行。 */
+    fun detectTravelMode(text: String): String? {
+        val t = text.lowercase()
+        if (t.contains("开车") || t.contains("自驾") || t.contains("驾车") || t.contains("自己开")) return "drive"
+        if (t.contains("步行") || t.contains("走路") || t.contains("走过去")) return "walk"
+        if (t.contains("骑行") || t.contains("骑车") || t.contains("自行车") || t.contains("单车")) return "bike"
+        if (t.contains("公交") || t.contains("地铁") || t.contains("坐车")) return "transit"
+        return null
+    }
+
+    /** 打开高德/地图查路线，读屏读出预计时间。mode 见 detectTravelMode。 */
+    suspend fun transitMinutes(
+        destName: String, destLat: Double?, destLon: Double?,
+        mode: String = "transit",
+    ): String? {
         val h = hands() ?: return "无障碍服务没开"
+        val canon = Place.canonical(destName)
         val known = Place.lookup(destName)
         val lat = destLat ?: known?.first
         val lon = destLon ?: known?.second
-        val uri = StringBuilder("androidamap://route/plan/?sourceApplication=voiceagent&dev=0&t=1")
+        val dnameForUri = canon?.first ?: destName
+        val tParam = when (mode) {
+            "drive" -> 0
+            "walk" -> 2
+            "bike" -> 3
+            else -> 1
+        }
+        val uri = StringBuilder("androidamap://route/plan/?sourceApplication=voiceagent&dev=0&t=" + tParam)
         uri.append("&sname=").append(java.net.URLEncoder.encode("我的位置", "UTF-8"))
         if (lat != null && lon != null) {
             uri.append("&dlat=").append(lat).append("&dlon=").append(lon)
         }
-        uri.append("&dname=").append(java.net.URLEncoder.encode(destName, "UTF-8"))
+        uri.append("&dname=").append(java.net.URLEncoder.encode(dnameForUri, "UTF-8"))
+        LogBus.log("路线：目标=" + destName + " -> dname=" + dnameForUri)
         if (!h.openUri(uri.toString())) return "地图没打开"
-        var best: Int? = null
-        var seen = ""
-        for (round in 0 until 6) {
+        // 高德不一定认识这个名字（如「紫金港正门」查不到）：会出现「输入终点」候选页，
+        // 这时让大模型从候选里挑最接近的，点进去再读路线时间
+        var resolved = false
+        var pickedOnce = false
+        var waited = 0
+        var minutesFromReady: Int? = null
+        while (waited < 12_000) {
             if (aborted()) return "已停止"
-            delay(2_500)
+            delay(1_000)
+            waited += 1_000
+            val d = h.dumpText()
+            val inputPage = d.contains("输入终点") || d.contains("请输入终点")
+            val onRoute = !inputPage && (d.contains("开始导航") || (d.contains("驾车") && d.contains("打车")))
+            if (onRoute) {
+                resolved = true
+                // 路线页一出来就立刻从这棵树里取时间（登录弹窗可能随后盖上来，就看不到了）
+                val head0 = d.take(1500)
+                val hm0 = Regex("(\\d{1,2})\\s*小时\\s*(\\d{1,2})\\s*分").find(head0)
+                val mins0 = Regex("(\\d{1,3})\\s*分钟").findAll(head0).map { it.groupValues[1].toInt() }.toList()
+                minutesFromReady = hm0?.let { it.groupValues[1].toInt() * 60 + it.groupValues[2].toInt() }
+                    ?: mins0.firstOrNull()
+                if (minutesFromReady != null) break
+            }
+            if (!pickedOnce && (d.contains("输入终点") || d.contains("请输入终点"))) {
+                pickedOnce = true
+                val candidates = d.split("\n").mapNotNull { line ->
+                    val t = line.trim()
+                    val m = Regex("^(.+?)\\s*\\(\\d+\\.\\d+,\\d+\\.\\d+\\)").find(t)
+                    m?.groupValues?.get(1)?.trim()
+                }.filter { it.length in 2..30 && (it.contains(destName.take(2)) || it.contains("紫金港")) }
+                    .distinct().take(12)
+                LogBus.log("路线：高德没直接认出路名，候选 " + candidates)
+                if (candidates.isNotEmpty()) {
+                    val brainKey = h.getSharedPreferences(MainActivity.PREFS, 0)
+                        .getString("deepseek_key", "").orEmpty()
+                    var chosen: String? = null
+                    if (brainKey.isNotBlank()) {
+                        val ans = runCatching {
+                            Brain.ask(
+                                brainKey,
+                                "主人要去「" + destName + "」。高德地图没直接认出来，给了这些候选地点：" +
+                                    candidates.joinToString("；") +
+                                    "。请选最可能是主人想去的那一个，只输出候选里的原文，不要解释。",
+                            )
+                        }.getOrNull()?.trim()
+                        chosen = candidates.firstOrNull { ans != null && (it.contains(ans) || ans.contains(it)) }
+                    }
+                    if (chosen == null) chosen = candidates.firstOrNull { it.contains("校区") || it.contains("门") } ?: candidates.first()
+                    LogBus.log("路线：选中候选 " + chosen)
+                    // 不走列表点击（容易点不准/键盘挡着）：直接把选中的地点名重新拼成路线 URI 打开
+                    runCatching { h.back() }
+                    delay(1_200)
+                    val uri2 = StringBuilder("androidamap://route/plan/?sourceApplication=voiceagent&dev=0&t=" + tParam)
+                    uri2.append("&sname=").append(java.net.URLEncoder.encode("我的位置", "UTF-8"))
+                    uri2.append("&dname=").append(java.net.URLEncoder.encode(chosen, "UTF-8"))
+                    h.openUri(uri2.toString())
+                    delay(3_000)
+                }
+            }
+        }
+        LogBus.log("路线：路线页就绪=" + resolved + "（等了 " + waited + "ms） 立刻读到=" + minutesFromReady)
+        var best: Int? = minutesFromReady
+        var seen = if (minutesFromReady != null) "就绪时直接读到" else ""
+        for (round in 0 until 5) {
+            if (aborted()) return "已停止"
+            if (best != null) break
+            if (round > 0) delay(2_000)
             val dump = h.dumpText()
-            val hm = Regex("(\\d{1,2})\\s*小时\\s*(\\d{1,2})\\s*分").find(dump)
-            val mins = Regex("(\\d{1,3})\\s*分钟").findAll(dump).map { it.groupValues[1].toInt() }.toList()
+            if (dump.contains("登录享更多") || dump.contains("请登录")) {
+                // 高德的登录弹层盖住了路线卡片：关掉再看
+                h.back()
+                delay(1_000)
+                continue
+            }
+            val inputPage = dump.contains("输入终点") || dump.contains("请输入终点")
+            val onRoute = !inputPage && (dump.contains("开始导航") || (dump.contains("驾车") && dump.contains("打车")))
+            if (!onRoute) { seen = "不在路线页"; continue }
+            val head = dump.take(1500)
+            val hm = Regex("(\\d{1,2})\\s*小时\\s*(\\d{1,2})\\s*分").find(head)
+            val mins = Regex("(\\d{1,3})\\s*分钟").findAll(head).map { it.groupValues[1].toInt() }.toList()
             seen = "小时分=" + (hm?.value ?: "-") + " 分钟=" + mins
             val total = hm?.let { it.groupValues[1].toInt() * 60 + it.groupValues[2].toInt() }
-                ?: mins.maxOrNull()
+                ?: mins.firstOrNull()
             if (total != null && total > 0) { best = total; break }
         }
-        LogBus.log("公交路线读数：" + seen)
+        LogBus.log("路线读数（" + mode + "）：" + seen)
         var minutes = best
         // 高德的路线卡片常常不进无障碍树，树里读不到就用截图问视觉模型
         if (minutes == null) {
@@ -571,9 +666,15 @@ object Skills {
                 for (tryIdx in 0 until 3) {
                     delay(2_500)
                     val jpeg = h.screenshotJpeg(1080, 70) ?: continue
+                    val modeName = when (mode) {
+                        "drive" -> "驾车"
+                        "walk" -> "步行"
+                        "bike" -> "骑行"
+                        else -> "公共交通"
+                    }
                     val ans = Vision.ask(
                         key, jpeg,
-                        "这是高德地图的公共交通路线页。页面上最大的那个时长文字是什么？" +
+                        "这是高德地图的" + modeName + "路线页。页面上最大的那个时长文字是什么？" +
                             "原样照抄，格式像「1小时12分」或「45分钟」，只输出这几个字，不要解释、不要计算。",
                     )?.trim()
                     LogBus.log("视觉读时长：" + ans)
@@ -582,10 +683,16 @@ object Skills {
                 }
             }
         }
+        val verb = when (mode) {
+            "drive" -> "开车"
+            "walk" -> "步行"
+            "bike" -> "骑行"
+            else -> "坐地铁"
+        }
         return when {
             minutes == null -> "路线已经打开在地图上了，但时间还没刷出来，你瞟一眼地图上的分钟数"
-            minutes >= 60 -> "坐地铁大概 " + (minutes / 60) + " 小时 " + (minutes % 60) + " 分钟，路线已经在地图上了"
-            else -> "坐地铁大概 " + minutes + " 分钟，路线已经在地图上了"
+            minutes >= 60 -> verb + "大概 " + (minutes / 60) + " 小时 " + (minutes % 60) + " 分钟，路线已经在地图上了"
+            else -> verb + "大概 " + minutes + " 分钟，路线已经在地图上了"
         }
     }
 }

@@ -22,6 +22,21 @@ object Place {
         Triple("萧山机场", 30.2295, 120.4340),
     )
 
+    /** 规范化地点：返回 (高德认识的正式名, 纬度, 经度)。 */
+    fun canonical(name: String): Triple<String, Double, Double>? {
+        if (name.isBlank()) return null
+        val n = name.replace(" ", "")
+        table.firstOrNull { n.contains(it.first) || it.first.contains(n) }?.let { return it }
+        // 高德只认正式名：把「紫金港正门」「玉泉东门」这类口语补成对应校区
+        if (n.contains("紫金港")) return Triple("浙江大学紫金港校区", 30.3063, 120.0865)
+        if (n.contains("玉泉")) return Triple("浙江大学玉泉校区", 30.2636, 120.1267)
+        if (n.contains("西溪")) return Triple("浙江大学西溪校区", 30.2740, 120.1350)
+        if (n.contains("华家池")) return Triple("浙江大学华家池校区", 30.2710, 120.1900)
+        if (n.contains("杭州东")) return Triple("杭州东站", 30.2900, 120.2130)
+        if (n.contains("萧山机场") || n.contains("机场")) return Triple("萧山机场", 30.2295, 120.4340)
+        return null
+    }
+
     /** 按名字模糊查坐标；查不到返回 null。 */
     fun lookup(name: String): Pair<Double, Double>? {
         if (name.isBlank()) return null

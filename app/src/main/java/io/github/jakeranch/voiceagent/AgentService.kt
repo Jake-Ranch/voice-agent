@@ -381,6 +381,17 @@ class AgentService : Service() {
             speak(if (ok2) "打好了" else "打不进去")
             return
         }
+        // 上一轮在问怎么去（开车/公交）
+        pendingRouteDest?.let { dest ->
+            val mode = Skills.detectTravelMode(cmd)
+            if (mode != null) {
+                val lat = pendingRouteLat
+                val lon = pendingRouteLon
+                pendingRouteDest = null
+                routeAnswer(dest, lat, lon, mode)
+                return
+            }
+        }
         // 上一轮在问规格
         pendingShopClarify?.let { s ->
             val parts = s.split("|")
@@ -891,11 +902,16 @@ class AgentService : Service() {
             if (dest.isBlank()) return false
             val lat = if (obj.isNull("lat")) null else obj.optDouble("lat")
             val lon = if (obj.isNull("lon")) null else obj.optDouble("lon")
-            announce("好的，我查一下去" + dest + "的公交地铁要多久。")
-            say("正在查去${dest}的公交路线")
-            val answer = Skills.transitMinutes(dest, lat, lon)
-            if (answer != null) { speak(answer); return true }
-            return runAgent("用高德地图查一下从现在去${dest}坐地铁要多久，把结果读给主人听", false)
+            // 用户没说怎么去，先问清楚（开车还是公交地铁），别默认按公交查
+            val mode = Skills.detectTravelMode(cmd)
+            if (mode == null) {
+                pendingRouteDest = dest
+                pendingRouteLat = lat
+                pendingRouteLon = lon
+                askThenListen("去" + dest + "你是想开车去，还是坐公交地铁？")
+                return true
+            }
+            return routeAnswer(dest, lat, lon, mode)
         }
         return false
     }
@@ -1734,6 +1750,7 @@ class AgentService : Service() {
      * 说完问题 → 等 TTS 念完 → 开录 → 识别 → 当成新指令处理。
      */
     private suspend fun askThenListen(question: String) {
+        stopBargeIn()   // 问问题的时候别开打断监听，否则它会把问题自己听进去
         ChatBus.agent(question)
         LogBus.log("追问：" + question)
         if (::speaker.isInitialized && speaker.isReady) speaker.speak(question) else toast(question)
@@ -1760,6 +1777,26 @@ class AgentService : Service() {
 
     /** 上次说"现在我将查看屏幕"的时间，避免连说两遍。 */
     @Volatile private var lastLookAnnounceAt = 0L
+
+    /** 等主人回答出行方式：要查路线到哪。 */
+    @Volatile private var pendingRouteDest: String? = null
+    @Volatile private var pendingRouteLat: Double? = null
+    @Volatile private var pendingRouteLon: Double? = null
+
+    /** 按指定出行方式查路线并播报。 */
+    private suspend fun routeAnswer(dest: String, lat: Double?, lon: Double?, mode: String): Boolean {
+        val name = when (mode) {
+            "drive" -> "开车"
+            "walk" -> "步行"
+            "bike" -> "骑行"
+            else -> "公交地铁"
+        }
+        announce("查一下去" + dest + "的" + name + "路线要多久")
+        say("正在查去${dest}的" + name + "路线")
+        val answer = Skills.transitMinutes(dest, lat, lon, mode)
+        if (answer != null) { speak(answer); return true }
+        return runAgent("用高德地图查一下从现在去${dest}的" + name + "路线要多久，把结果读给主人听", false)
+    }
 
     /** 等主人补充规格：app|query。 */
     @Volatile private var pendingShopClarify: String? = null
