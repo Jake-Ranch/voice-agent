@@ -507,14 +507,23 @@ object Shopping {
         runCatching { ctx.startActivity(launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
         kotlinx.coroutines.delay(6_000)
         // 上次可能停在商品详情/购物车/选规格页：一路返回回到主页再搜，避免残留界面干扰
-        repeat(5) {
+        // 注意：淘宝主页本身就有「淘工厂」，不能用它来判断“不在主页”（之前就是这个 bug 导致连按 5 次返回）
+        var homeTries = 0
+        while (homeTries < 6) {
+            if (h.currentPackage() != it.pkg) {
+                LogBus.log("购物：当前不在目标 App（" + h.currentPackage() + "），重新拉起")
+                runCatching { ctx.startActivity(launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                kotlinx.coroutines.delay(2_500)
+            }
             val dumpNow = runCatching { h.dumpText() }.getOrNull().orEmpty()
             val atHome = dumpNow.contains("我的淘宝") && !dumpNow.contains("搜宝贝") &&
-                !dumpNow.contains("加入购物车") && !dumpNow.contains("淘工厂")
-            if (atHome) return@repeat
+                !dumpNow.contains("加入购物车") && !dumpNow.contains("立即购买") &&
+                !dumpNow.contains("确认订单")
+            if (atHome) break
             LogBus.log("购物：不在主页，返回一次")
             h.back()
             kotlinx.coroutines.delay(1_200)
+            homeTries++
         }
         AutoDialog.handle(h)?.let {
             LogBus.log("购物：处理首启弹窗 " + it)
@@ -546,8 +555,20 @@ object Shopping {
             return null
         }
 
-        // 普通文字搜索：先用记住的坐标（淘宝搜索栏位置固定），再退回按 id
-        var opened = h.tapById("searchEdit") || h.tapByTextContains("搜宝贝")
+        // 普通文字搜索：按主页搜索栏的真实 id 点击（home 页是 search_bar_container / search_view，
+        // 搜索页里才是 searchEdit），逐个试，点完立刻验证有没有进搜索页
+        var opened = false
+        for (barId in listOf("search_bar_container", "search_view", "searchEdit")) {
+            if (h.tapById(barId)) {
+                kotlinx.coroutines.delay(1_500)
+                if (h.dumpText().contains("搜宝贝") || h.keyboardReady()) {
+                    opened = true
+                    LogBus.log("购物：点搜索框命中 id " + barId)
+                    break
+                }
+            }
+        }
+        if (!opened) opened = h.tapByTextContains("搜宝贝")
         if (!opened) {
             // 按 id 点不到：截图让视觉找顶部搜索框，别用猜的坐标
             val shot = h.screenshotJpeg(1080, 70)

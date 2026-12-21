@@ -274,13 +274,41 @@ object Skills {
         delay(4_500)
         if (aborted()) return "已停止"
         val key = visionKey(h)
-        // 先按文字点「打车」标签（高德改版后写死坐标会点到「租车」），点不到再用坐标兜底
-        val tappedByText = h.tapByText("打车") || h.tapByTextContains("打车")
-        if (!tappedByText) {
-            h.tapByFraction(0.358f, 0.149f)
-            LogBus.log("打车：点标签用坐标兜底 0.358,0.149")
-        } else {
-            LogBus.log("打车：点标签命中文字「打车」")
+        // 找「打车」标签：文字命中 → 横向滑动标签栏再看（高德的出行方式标签可以左右滑）
+        // → 视觉定位。不再用写死坐标（那个坐标会点到顶部的目的地输入框）。
+        var tapped = h.tapByText("打车") || h.tapByTextContains("打车")
+        if (tapped) LogBus.log("打车：点标签命中文字「打车」")
+        var tabSwipes = 0
+        while (!tapped && tabSwipes < 3) {
+            LogBus.log("打车：标签栏里没看到「打车」，横向滑动找（第 " + (tabSwipes + 1) + " 次）")
+            h.swipe(0.85f, 0.30f, 0.15f, 0.30f)
+            delay(1_200)
+            tapped = h.tapByText("打车") || h.tapByTextContains("打车")
+            tabSwipes++
+        }
+        if (!tapped && key.isNotBlank()) {
+            val shot = h.screenshotJpeg(1080, 70)
+            if (shot != null) {
+                val ans = Vision.ask(
+                    key, shot,
+                    "这是高德地图的路线方案页面。页面上有一排出行方式标签（驾车、公交、打车、步行、骑行等）。" +
+                        "只输出 JSON：{\"x\":0.6,\"y\":0.3}（「打车」标签中心的屏幕比例，0~1）；" +
+                        "如果当前屏幕没有「打车」标签，就输出 {\"x\":-1,\"y\":-1}",
+                ).orEmpty()
+                val obj = runCatching {
+                    org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
+                }.getOrNull()
+                val vx = obj?.optDouble("x", -1.0) ?: -1.0
+                val vy = obj?.optDouble("y", -1.0) ?: -1.0
+                if (vx >= 0 && vy >= 0) {
+                    LogBus.log("打车：视觉定位「打车」标签 " + vx + "," + vy)
+                    h.tapByFraction(vx.toFloat().coerceIn(0.05f, 0.95f), vy.toFloat().coerceIn(0.05f, 0.95f))
+                    tapped = true
+                }
+            }
+        }
+        if (!tapped) {
+            return "高德路线页里没找到「打车」标签（可能在高德的别的页面），你手动点一下打车标签我再读数"
         }
         delay(3_000)
         val afterTap = h.dumpText()
@@ -291,7 +319,9 @@ object Skills {
             h.back()
             delay(1_500)
             if (!(h.tapByText("打车") || h.tapByTextContains("打车"))) {
-                h.tapByFraction(0.358f, 0.149f)
+                h.swipe(0.85f, 0.30f, 0.15f, 0.30f)
+                delay(1_200)
+                h.tapByText("打车") || h.tapByTextContains("打车")
             }
             delay(2_500)
         }
