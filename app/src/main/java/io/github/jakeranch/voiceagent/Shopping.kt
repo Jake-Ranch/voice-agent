@@ -210,6 +210,14 @@ object Shopping {
                     inDetail = afterTapNow.contains("加入购物车") || afterTapNow.contains("立即购买") ||
                         afterTapNow.contains("立即抢购") || afterTapNow.contains("宝贝详情")
                     LogBus.log("购物视觉：点完是否进了详情页=" + inDetail)
+                    if (inDetail) {
+                        // 进了详情页就别再等视觉下指令了：直接按流程选规格 + 加购 + 核实
+                        LogBus.log("购物：已进详情页，直接执行加购")
+                        addAttempts++
+                        val outcome = addToCartVerified(h, key, goal, select.ifEmpty { listOf(specs) })
+                        if (outcome != null) return outcome
+                        LogBus.log("购物：加购未确认成功，继续看页面")
+                    }
                 }
                 "add_cart" -> {
                     addAttempts++

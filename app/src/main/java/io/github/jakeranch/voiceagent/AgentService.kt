@@ -403,7 +403,11 @@ class AgentService : Service() {
                     MemoryStore.remember(this, "[偏好] 手机型号 = " + cmd)
                     LogBus.log("记住手机型号：" + cmd)
                 }
-                handleCommand("在" + app + "买" + q + " " + cmd)
+                // 上一轮已经确认过的词必须保留：直接拼接，不再交给模型重抽（不然「十字」这种会被丢掉）
+                val merged = mergeQueryParts(q, cmd)
+                shopForcedQuery = merged
+                LogBus.log("购物：追问合并 -> " + merged)
+                handleCommand("在" + app + "买" + merged)
                 return
             }
             pendingShopClarify = null
@@ -943,7 +947,9 @@ class AgentService : Service() {
             // 手机壳/钢化膜必须知道机型，否则买回来装不上
             val knownInfo = MemoryStore.all(this).joinToString("；") { it.text }.take(300)
             val brief = Understand.brief(apiKey(), cmd, intent.appName, knownInfo)
-            if (brief != null && brief.ask != null) {
+            val forcedQuery = shopForcedQuery
+            if (forcedQuery != null) shopForcedQuery = null
+            if (forcedQuery == null && brief != null && brief.ask != null) {
                 pendingShopClarify = intent.appName + "|" + brief.query
                 askThenListen(brief.ask)
                 return ""
@@ -954,17 +960,17 @@ class AgentService : Service() {
             val isCase = Regex("手机壳|手机套|保护壳|钢化膜").containsMatchIn(intent.query)
             val modelInCmd = Regex("红米|小米|华为|荣耀|iphone|苹果|note|mate|p\\d|k\\d|reno|vivo|oppo|一加|三星|真我")
                 .containsMatchIn(cmd.lowercase())
-            var shopQuery = brief?.query ?: intent.query
+            var shopQuery = forcedQuery ?: brief?.query ?: intent.query
+            if (forcedQuery != null) LogBus.log("购物：使用追问合并后的搜索词 -> " + shopQuery)
             // 规格（机型/尺寸/颜色/容量）必须进搜索词，不能只留在 specs 里
             val specPart = intent.specs
                 .replace("包邮", "").replace("旗舰店", "").replace("好评", "")
                 .replace("7天无理由", "").replace("大厂", "").trim()
-            if (specPart.isNotBlank() && !shopQuery.contains(specPart)) {
-                shopQuery = shopQuery + " " + specPart
-                LogBus.log("购物：规格并入搜索词 -> " + shopQuery)
+            if (specPart.isNotBlank()) {
+                shopQuery = mergeQueryParts(shopQuery, specPart)
             }
             if (isCase && !modelInCmd && savedModel.isNotBlank()) {
-                shopQuery = intent.query + " " + savedModel
+                shopQuery = mergeQueryParts(intent.query + " " + savedModel, shopQuery)
                 LogBus.log("购物：用记住的机型 " + savedModel)
             }
 
@@ -1777,6 +1783,23 @@ class AgentService : Service() {
 
     /** 上次说"现在我将查看屏幕"的时间，避免连说两遍。 */
     @Volatile private var lastLookAnnounceAt = 0L
+
+    /** 追问回答后强制使用的购物搜索词（保住已确认的限定词）。 */
+    @Volatile private var shopForcedQuery: String? = null
+
+    /** 把追加词拼进搜索词：同义重复（20mm / 20毫米）只留一个。 */
+    private fun mergeQueryParts(base: String, extra: String): String {
+        var out = base.trim()
+        val tokens = extra.trim().split(Regex("[\\s,，、;；/]+")).filter { it.isNotBlank() }
+        for (t in tokens) {
+            if (out.contains(t)) continue
+            val num = Regex("(\\d+(?:\\.\\d+)?)").find(t)?.groupValues?.get(1)
+            val isMm = t.endsWith("mm", true) || t.endsWith("毫米")
+            if (num != null && isMm && (out.contains(num + "mm", true) || out.contains(num + "毫米"))) continue
+            out = (out + " " + t).trim()
+        }
+        return out
+    }
 
     /** 等主人回答出行方式：要查路线到哪。 */
     @Volatile private var pendingRouteDest: String? = null
