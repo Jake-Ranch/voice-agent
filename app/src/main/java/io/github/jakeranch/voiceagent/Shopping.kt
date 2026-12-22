@@ -274,7 +274,11 @@ object Shopping {
     private fun skuSheetOpen(h: HandsService): Boolean {
         val d = runCatching { h.dumpText() }.getOrNull().orEmpty()
         if (d.isBlank()) return false
-        val titled = d.contains("请选择") || d.contains("选择规格") || d.contains("选择 规格")
+        // 淘宝新的选规格弹窗是独立窗口 #fm_sku_content，里面的文字完全不进无障碍树
+        val titled = d.contains("fm_sku_content") ||
+            d.contains("请选择") || d.contains("选择规格") || d.contains("选择 规格") ||
+            d.contains("颜色分类") || d.contains("商品规格") || d.contains("尺码") || d.contains("规格分类") ||
+            Regex("\\d+\\s*[*x×]\\s*\\d+\\s*[\\(\\[（]\\d+\\s*[个只]").containsMatchIn(d)
         val actionable = h.hasExactText("确定") || h.hasExactText("完成") ||
             h.hasExactText("加入购物车")
         return titled && actionable
@@ -360,22 +364,44 @@ object Shopping {
         if (!tapAddToCart(h, key)) {
             return "没找到「加入购物车」按钮，先停在这，你看一下是不是没进商品详情页"
         }
-        kotlinx.coroutines.delay(900)
-
-        // 1) 先抓成功提示（toast 一闪而过）
-        if (h.waitForAnyText(CART_SUCCESS, 2_500)) {
-            return "已经加进购物车了（" + specNote(wants) + "）"
+        // 等结果：成功提示(一闪而过) 或 规格浮层。
+        // 实测淘宝的规格弹窗窗口要 8~10 秒左右才真正出现在无障碍树里，等太短会误判成"没反应"。
+        var sheetUp = false
+        var success = false
+        for (tryTap in 0 until 2) {
+            if (tryTap > 0) {
+                LogBus.log("购物：等了 15 秒还没弹出规格窗或成功提示，再点一次加入购物车")
+                kotlinx.coroutines.delay(600)
+                tapAddToCart(h, key)
+            }
+            for (i in 0 until 16) {
+                kotlinx.coroutines.delay(700)
+                if (skuSheetOpen(h)) { sheetUp = true; break }
+                if (h.waitForAnyText(CART_SUCCESS, 10)) { success = true; break }
+            }
+            if (success || sheetUp) break
         }
-        // 2) 弹出选规格浮层：选规格 → 确定 → 需要时再点一次加购
-        if (skuSheetOpen(h)) return resolveSkuSheet(h, key, goal, wants)
-        // 3) 没有成功提示：打开购物车做实证核对，绝不凭感觉说加好了
+        if (success) return "已经加进购物车了（" + specNote(wants) + "）"
+        if (sheetUp) return resolveSkuSheet(h, key, goal, wants)
+        // 没有成功提示也没有规格浮层：打开购物车做实证核对，绝不凭感觉说加好了
         LogBus.log("购物：加购后没抓到成功提示")
         return verifyInCart(h, key, goal, wants)
     }
 
+    /** 从 wants 拼出规格目标词：M3 + 20mm → "M3*20"；否则用最长的像样词。 */
+    private fun skuTargetText(wants: List<String>): String {
+        val all = wants.joinToString(" ")
+        val dia = Regex("(?i)(M\\d+(?:\\.\\d+)?)").find(all)?.groupValues?.get(1)?.uppercase()
+        val len = Regex("(\\d+(?:\\.\\d+)?)\\s*(?:mm|毫米)", RegexOption.IGNORE_CASE).find(all)?.groupValues?.get(1)
+            ?: dia?.let { d -> Regex("(?i)" + Regex.escape(d) + "\\s*[*x×]\\s*(\\d+(?:\\.\\d+)?)").find(all)?.groupValues?.get(1) }
+        if (dia != null && len != null) return dia + "*" + len
+        val cand = wants.map { it.trim() }.filter { it.length in 2..20 && it != "null" && it !in SPEC_NOISE }
+        return cand.maxByOrNull { it.length } ?: ""
+    }
+
     /**
-     * 处理选规格浮层：选规格 → 点确定/加入购物车 → 核实。
-     * 浮层里的「加入购物车」本身就是加购，不再重复点商品页按钮（避免加两件）。
+     * 处理选规格浮层：选规格 → 点加入购物车 → 核实。
+     * 淘宝的规格弹窗（#fm_sku_content）文字不进无障碍树，只能截图让视觉找目标规格并滚动。
      */
     private suspend fun resolveSkuSheet(
         h: HandsService,
@@ -383,49 +409,47 @@ object Shopping {
         goal: String,
         wants: List<String>,
     ): String? {
-        LogBus.log("购物：处理选规格浮层")
-        selectSkuSheet(h, key, wants)
-        var confirmTap = ""
-        for (t in listOf("确定", "完成", "加入购物车")) {
-            if (h.tapExactText(t)) {
-                confirmTap = t
-                LogBus.log("购物：浮层点「" + t + "」")
-                break
+        LogBus.log("购物：处理选规格浮层（#fm_sku_content）")
+        val target = skuTargetText(wants)
+        var picked = false
+        if (target.isNotBlank() && key.isNotBlank()) {
+            val hint = "淘宝选规格弹窗的规格列表（选项像 M3*20(200个)、M3*20 这种写法）"
+            for (round in 0..9) {
+                val p = Vision.locateText(key, h, target, hint)
+                if (p != null) {
+                    h.tapByFraction(p.first, p.second)
+                    LogBus.log("购物：视觉选中规格「" + target + "」 " + p.first + "," + p.second)
+                    picked = true
+                    kotlinx.coroutines.delay(1_000)
+                    break
+                }
+                LogBus.log("购物：当前屏没看到规格「" + target + "」，往下滚（第 " + (round + 1) + " 次）")
+                h.swipe(0.5f, 0.68f, 0.5f, 0.32f)
+                kotlinx.coroutines.delay(1_200)
             }
+            if (!picked) LogBus.log("购物：滚了 10 屏视觉也没看到规格「" + target + "」")
         }
-        if (confirmTap.isBlank()) {
-            val p = Vision.locateText(key, h, "确定", "淘宝选规格弹窗底部")
-            if (p != null) {
-                h.tapByFraction(p.first, p.second)
-                confirmTap = "确定"
-                LogBus.log("购物：视觉定位浮层确认 " + p.first + "," + p.second)
-            }
-        }
-        kotlinx.coroutines.delay(1_800)
-        if (h.waitForAnyText(CART_SUCCESS, 2_500)) {
+        // 浮层底部的「加入购物车」按钮无障碍读不到，按实测位置点（橙色整条按钮在屏幕底部，中心约 y=0.93）
+        h.tapByFraction(0.5f, 0.93f)
+        LogBus.log("购物：点浮层底部加入购物车（0.5,0.93）")
+        kotlinx.coroutines.delay(2_000)
+        if (h.waitForAnyText(CART_SUCCESS, 2_000)) {
             return "已经加进购物车了（" + specNote(wants) + "）"
         }
-        if (skuSheetOpen(h)) {
-            // 规格还没选完：不假装成功，停下让主人补一句
-            val still = wants.joinToString("/").ifBlank { "还没给" }
-            return "商品要选规格，浮层还没选完（你说的：" + still +
-                "）。先停在这，你说一下要哪个型号/颜色，我再选"
+        val d = runCatching { h.dumpText() }.getOrNull().orEmpty()
+        if (!d.contains("fm_sku_content")) {
+            LogBus.log("购物：规格浮层已关闭，去购物车核对是否真的加进去了")
+            return verifyInCart(h, key, goal, wants)
         }
-        if (confirmTap == "确定" || confirmTap == "完成") {
-            // 浮层只是被确认关掉，商品页还要再点一次加购
-            LogBus.log("购物：浮层确认后回到商品页，再点一次加入购物车")
-            if (tapAddToCart(h, key)) {
-                kotlinx.coroutines.delay(1_200)
-                if (h.waitForAnyText(CART_SUCCESS, 2_500)) {
-                    return "已经加进购物车了（" + specNote(wants) + "）"
-                }
-            }
-        }
-        return verifyInCart(h, key, goal, wants)
+        val still = wants.joinToString("/").ifBlank { "还没给" }
+        return "规格弹窗还开着（" + (if (picked) "已经点了「" + target + "」" else "没找到「" + target + "」") +
+            "），加购没确认成功。先停在这，你说的规格是：" + still + "，你看一眼"
     }
 
     /** 在选规格浮层里逐个点主人要的规格；文字点不到就用带网格的截图让视觉找。 */
     private suspend fun selectSkuSheet(h: HandsService, key: String, wants: List<String>) {
+        // 先按「型号+长度」这种组合去匹配（如 M3*20(200个)），别让候选词 "M3" 误点到 M3*18
+        if (scrollPickSkuByTokens(h, wants)) return
         for (v in specCandidates(wants)) {
             if (h.tapExactText(v)) {
                 LogBus.log("购物：浮层选「" + v + "」")
@@ -446,6 +470,55 @@ object Shopping {
                 LogBus.log("购物：浮层里没找到规格「" + v + "」")
             }
         }
+    }
+
+    /**
+     * 规格很多（例如 282 个 M1~M8 螺丝选项）时：按「M3 + 20mm」组合出「M3*20」，
+     * 在浮层里向下滚动查找并点选；找不到返回 false 交给其他方式。
+     */
+    private suspend fun scrollPickSkuByTokens(h: HandsService, wants: List<String>): Boolean {
+        val all = wants.joinToString(" ")
+        val dia = Regex("(?i)(M\\d+(?:\\.\\d+)?)").find(all)?.groupValues?.get(1)?.uppercase() ?: return false
+        val len = Regex("(\\d+(?:\\.\\d+)?)\\s*(?:mm|毫米)", RegexOption.IGNORE_CASE).find(all)?.groupValues?.get(1)
+            ?: Regex("(?i)" + Regex.escape(dia) + "\\s*[*x×]\\s*(\\d+(?:\\.\\d+)?)").find(all)?.groupValues?.get(1)
+        val pat = if (len != null) Regex("(?i)" + Regex.escape(dia) + "\\s*[*x×]\\s*" + Regex.escape(len) + "(?![0-9.])")
+        else Regex("(?i)" + Regex.escape(dia) + "\\s*[*x×]")
+        LogBus.log("购物：按规格组合查找 " + dia + (len?.let { "*" + it } ?: "") + "（向下滚动浮层）")
+        for (i in 0..10) {
+            val d = runCatching { h.dumpText() }.getOrNull().orEmpty()
+            if (!skuSheetOpen(h)) {
+                LogBus.log("购物：规格浮层已经不在，停止滚动查找")
+                return false
+            }
+            val m = pat.find(d)
+            if (m != null) {
+                // 取出这一行完整的选项文字（去掉后面的坐标/标记）
+                val line = d.split("\n").firstOrNull { pat.containsMatchIn(it) }.orEmpty()
+                val label = line.trim()
+                    .replace(Regex("\\s*\\(\\d+\\.\\d+,\\d+\\.\\d+\\)\\s*$"), "")
+                    .replace(Regex("\\s*#[^\\s]+"), "")
+                    .replace("[可点]", "").trim()
+                val hit = m.value.trimEnd('(').trim()
+                LogBus.log("购物：找到规格选项「" + label + "」（第 " + (i + 1) + " 屏）")
+                val r = h.boundsOfText(hit)
+                if (r != null) {
+                    h.tapAt(r.exactCenterX(), r.exactCenterY())
+                    LogBus.log("购物：点选规格坐标 " + r.exactCenterX() + "," + r.exactCenterY())
+                    kotlinx.coroutines.delay(900)
+                    return true
+                }
+                if (h.tapByText(label) || h.tapByText(hit)) {
+                    LogBus.log("购物：点选规格文字「" + label + "」")
+                    kotlinx.coroutines.delay(900)
+                    return true
+                }
+                LogBus.log("购物：找到文字但点不到「" + label + "」")
+            }
+            h.swipe(0.5f, 0.68f, 0.5f, 0.32f)
+            kotlinx.coroutines.delay(1_300)
+        }
+        LogBus.log("购物：滚动 10 屏没找到规格 " + dia + (len?.let { "*" + it } ?: ""))
+        return false
     }
 
     /**
