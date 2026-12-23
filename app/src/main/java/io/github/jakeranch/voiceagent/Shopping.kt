@@ -18,6 +18,14 @@ object Shopping {
         val budget: String,
     )
 
+    /** 最近一次进入并核对过的商品详情标题（给多轮「补充规格」判断已买的货是否已满足要求）。 */
+    @Volatile
+    var lastDetailTitle: String = ""
+
+    /** 最近一次购物车核对成功时看到的商品摘要（标题/规格/店铺 + 详情标题）。 */
+    @Volatile
+    var lastAddedSummary: String = ""
+
     private val apps = listOf(
         Triple("淘宝", "com.taobao.taobao", "com.taobao.taobao"),
         Triple("天猫", "com.tmall.wireless", "com.tmall.wireless"),
@@ -218,12 +226,13 @@ object Shopping {
                         val ready = waitDetail(h, 8_000)
                         val dAfter = runCatching { h.dumpText() }.getOrNull().orEmpty()
                         val title = detailTitle(dAfter)
+                        if (title.isNotBlank()) lastDetailTitle = title
                         val bad = if (title.isNotBlank()) detailMismatch(title, wants) else ""
                         LogBus.log("购物：详情页就绪=" + ready + " 标题=" + title.take(40) + " 不符=" + bad)
                         if (ready && bad.isBlank()) {
                             addAttempts++
                             LogBus.log("购物：进对详情页，直接执行加购")
-                            val outcome = addToCartVerified(h, key, goal, select.ifEmpty { listOf(specs) })
+                            val outcome = addToCartVerified(h, key, goal, wants)
                             if (outcome != null) return outcome
                             LogBus.log("购物：加购未确认成功，退出详情重新选")
                         } else {
@@ -324,6 +333,7 @@ object Shopping {
                     LogBus.log("购物视觉：点完是否进了详情页=" + inDetail)
                     if (inDetail) {
                         val title = detailTitle(afterTapNow)
+                        if (title.isNotBlank()) lastDetailTitle = title
                         val bad = if (title.isNotBlank()) detailMismatch(title, wants) else ""
                         LogBus.log("购物：详情标题=" + title.take(40) + " 不符=" + bad)
                         if (bad.isNotBlank()) {
@@ -337,7 +347,7 @@ object Shopping {
                         // 进了详情页就别再等视觉下指令了：直接按流程选规格 + 加购 + 核实
                         LogBus.log("购物：已进详情页，直接执行加购")
                         addAttempts++
-                        val outcome = addToCartVerified(h, key, goal, select.ifEmpty { listOf(specs) })
+                        val outcome = addToCartVerified(h, key, goal, wants)
                         if (outcome != null) return outcome
                         LogBus.log("购物：加购未确认成功，继续看页面")
                     }
@@ -345,7 +355,7 @@ object Shopping {
                 "add_cart" -> {
                     addAttempts++
                     LogBus.log("购物：第 " + addAttempts + " 次尝试加入购物车")
-                    val outcome = addToCartVerified(h, key, goal, select.ifEmpty { listOf(specs) })
+                    val outcome = addToCartVerified(h, key, goal, wants)
                     if (outcome != null) return outcome
                     if (addAttempts >= 2) {
                         return "我点了加入购物车，但没能确认真的加进去了（没看到成功提示）。先停下，不再重复点，你看一眼购物车"
@@ -355,7 +365,7 @@ object Shopping {
                 "done" -> {
                     // 视觉说"挑好了"不等于已经加进购物车：走同一条核实过的加购流程
                     addAttempts++
-                    val outcome = addToCartVerified(h, key, goal, select.ifEmpty { listOf(specs) })
+                    val outcome = addToCartVerified(h, key, goal, wants)
                     if (outcome != null) return outcome
                     if (addAttempts >= 2) {
                         return "挑好了，但没能确认加进购物车。先停下，你看一眼购物车"
@@ -580,15 +590,33 @@ object Shopping {
         return ""
     }
 
+    /** 在规格弹窗里找底部「加入购物车」按钮（不同商品弹窗高度/布局不同，靠视觉定位更稳）。 */
+    private suspend fun locateSheetAddButton(key: String, h: HandsService): Pair<Float, Float>? {
+        if (key.isBlank()) return null
+        val jpeg = h.screenshotJpeg(1080, 75) ?: return null
+        val ans = Vision.ask(
+            key, jpeg,
+            "这是淘宝的选规格弹窗截图。弹窗最底部有一条橙色按钮，通常写着「加入购物车」（有的写「确定」）。" +
+                "请给出这个底部橙色按钮中心的屏幕比例坐标：只输出 JSON：{\"x\":0.5,\"y\":0.94}；找不到就输出 {\"x\":-1}。",
+        ).orEmpty()
+        LogBus.log("视觉找规格窗加购按钮：" + ans.replace("\n", " ").take(80))
+        val obj = runCatching {
+            org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
+        }.getOrNull() ?: return null
+        val x = obj.optDouble("x", -1.0); val y = obj.optDouble("y", -1.0)
+        if (x < 0 || y < 0 || x > 1 || y > 1) return null
+        return x.toFloat() to y.toFloat()
+    }
+
     /** 在当前屏的规格选项列表里找目标（只找列表选项，不点顶部当前已选大图）。 */
     private suspend fun locateSkuOption(key: String, h: HandsService, target: String): Pair<Float, Float>? {
         val jpeg = h.screenshotJpeg(1080, 75) ?: return null
         val ans = Vision.ask(
             key, jpeg,
-            "这是淘宝的规格选择弹窗截图。弹窗下半部分是规格选项列表，每个选项是「左边小图 + 文字如 M1.6*4 (50个)」的格子；" +
-                "顶部大图和价格是当前已选规格，不算选项。" +
+            "这是淘宝的规格选择弹窗截图。弹窗下半部分是规格选项列表，两列布局：左列选项中心 x≈0.26，右列选项中心 x≈0.74；" +
+                "每个选项由左边小图 + 右边文字（如 M1.6*4 (50个)）组成；顶部大图和价格是当前已选规格，不算选项。" +
                 "请判断选项列表中是否有「" + target + "」这一项（写法可能是 M3*20、M3x20、M3×20、M3*20(200个)）。" +
-                "有就输出 JSON：{\"found\":true,\"x\":0.35,\"y\":0.6}（该项中心点屏幕比例坐标，0~1）；没有就只输出 {\"found\":false}。",
+                "有就输出 JSON：{\"found\":true,\"x\":0.26,\"y\":0.6}（x/y 是该选项中心点屏幕比例：左列填约 0.26、右列填约 0.74）；没有就只输出 {\"found\":false}。",
         ).orEmpty()
         LogBus.log("视觉找规格「" + target + "」：" + ans.replace("\n", " ").take(100))
         val obj = runCatching {
@@ -626,14 +654,25 @@ object Shopping {
             for (round in 0..9) {
                 val p = locateSkuOption(key, h, target)
                 if (p != null) {
-                    h.tapByFraction(p.first, p.second)
-                    LogBus.log("购物：点了候选规格坐标 " + p.first + "," + p.second + "，复核当前已选…")
-                    kotlinx.coroutines.delay(900)
-                    val cur2 = askCurrentSku(key, h)
-                    LogBus.log("购物：点完复核当前已选=" + cur2)
-                    if (sameSku(cur2, target)) { selected = true; break }
-                    if (isSpecLike(cur2)) LogBus.log("购物：点到的是「" + cur2 + "」不是目标，继续找")
-                    else LogBus.log("购物：复核没读准，继续找（不会带未确认的规格加购）")
+                    // 模型给的 x 偶尔落在两列中间的空隙：同一行再试左/右列中心各一次（每次都用顶部已选复核）
+                    val tries = LinkedHashSet<Pair<Float, Float>>()
+                    tries.add(p.first to p.second)
+                    when {
+                        p.first in 0.38f..0.62f -> { tries.add(0.26f to p.second); tries.add(0.74f to p.second) }
+                        p.first < 0.5f -> tries.add(0.74f to p.second)
+                        else -> tries.add(0.26f to p.second)
+                    }
+                    for ((tx, ty) in tries) {
+                        h.tapByFraction(tx, ty)
+                        LogBus.log("购物：点了候选规格坐标 " + tx + "," + ty + "，复核当前已选…")
+                        kotlinx.coroutines.delay(900)
+                        val cur2 = askCurrentSku(key, h)
+                        LogBus.log("购物：点完复核当前已选=" + cur2)
+                        if (sameSku(cur2, target)) { selected = true; break }
+                        if (isSpecLike(cur2)) LogBus.log("购物：点到的是「" + cur2 + "」不是目标，继续找")
+                        else LogBus.log("购物：复核没读准，继续找（不会带未确认的规格加购）")
+                    }
+                    if (selected) break
                 }
                 LogBus.log("购物：当前屏没看到规格选项「" + target + "」，往下滚（第 " + (round + 1) + " 次）")
                 h.swipe(0.5f, 0.66f, 0.5f, 0.30f)
@@ -648,11 +687,29 @@ object Shopping {
                 return "规格弹窗里没找到「" + target + "」这个规格，我没乱加。你说的规格：" + still + "，要不要换一家或换个说法？"
             }
         }
-        // 3) 点弹窗底部「加入购物车」（实测整条橙色按钮中心约 (0.5, 0.925)）
+        // 3) 点弹窗底部「加入购物车」：不同商品弹窗高度/布局不一样，(0.5,0.925) 只当第一选择。
+        //    没关就先复核当前已选仍是目标（防误触改规格），再用视觉定位底部橙色按钮点第二次。
         var added = false
         for (tryAdd in 0 until 2) {
-            h.tapByFraction(0.5f, 0.925f)
-            LogBus.log("购物：点规格窗底部「加入购物车」（第 " + (tryAdd + 1) + " 次）")
+            if (tryAdd == 1) {
+                if (!skuSheetOpen(h)) { added = true; break }
+                val curNow = askCurrentSku(key, h)
+                if (!sameSku(curNow, target)) {
+                    LogBus.log("购物：第一次没点中加购，且当前已选不是目标了（" + curNow + "），不再盲点")
+                    return "规格弹窗还开着，加购没确认成功（第一次点偏了，当前已选：" + curNow.ifBlank { "读不准" } + "）。先停在这，你看一眼"
+                }
+                val p = locateSheetAddButton(key, h)
+                if (p != null) {
+                    h.tapByFraction(p.first, p.second)
+                    LogBus.log("购物：视觉定位规格窗「加入购物车」按钮 " + p.first + "," + p.second)
+                } else {
+                    h.tapByFraction(0.5f, 0.94f)
+                    LogBus.log("购物：视觉没定位到按钮，试 (0.5,0.94)")
+                }
+            } else {
+                h.tapByFraction(0.5f, 0.925f)
+                LogBus.log("购物：点规格窗底部「加入购物车」（0.5,0.925）")
+            }
             for (i in 0 until 12) {
                 kotlinx.coroutines.delay(400)
                 if (h.waitForAnyText(CART_SUCCESS, 10)) { added = true; LogBus.log("购物：看到加购成功提示"); break }
@@ -817,8 +874,9 @@ object Shopping {
                 val ans = Vision.ask(
                     key, jpeg,
                     "这是淘宝购物车页面截图。目标商品：" + goal + "。" + wantLine + "\n" +
-                        "请看购物车列表里是否真的有这件商品（看商品图片/标题/规格行/店铺），规格是否对得上。\n" +
-                        "只输出 JSON：{\"in_cart\":true 或 false,\"evidence\":\"看到的商品标题和规格（照抄）\"}",
+                        "只看购物车列表最上面第一件商品（最新加入的那件，通常在第一个店铺分组里的第一行）。" +
+                        "它的标题/规格行/店铺是否与目标一致（规格要对得上）？\n" +
+                        "只输出 JSON：{\"in_cart\":true 或 false,\"evidence\":\"最上面第一件商品的标题+规格+店铺（照抄）\"}",
                 ).orEmpty()
                 val obj = runCatching {
                     org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
@@ -831,6 +889,8 @@ object Shopping {
             }
         }
         if (visionHit == true) {
+            lastAddedSummary = (evidence + " " + lastDetailTitle).trim()
+            LogBus.log("购物：购物车核对通过，商品摘要 -> " + lastAddedSummary.take(80))
             return "已经加进购物车了，我在购物车里核对到了（" + evidence + "；" + specNote(wants) + "）"
         }
         if (visionHit == false) {

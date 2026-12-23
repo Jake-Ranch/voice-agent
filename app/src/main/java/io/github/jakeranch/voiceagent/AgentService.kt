@@ -1130,6 +1130,8 @@ class AgentService : Service() {
             lastShopAt = System.currentTimeMillis()
             lastAddedSummary = ""
             lastAddedAt = 0L
+            Shopping.lastDetailTitle = ""
+            Shopping.lastAddedSummary = ""
             announce("去" + intent.appName + "找「" + shopQuery + "」")
             val answered = { k: String ->
                 MemoryStore.all(this).any { it.text.startsWith("[建议] " + k) }
@@ -1164,15 +1166,12 @@ class AgentService : Service() {
                 },
             )
             if (res.contains("已经加进购物车")) {
-                runCatching {
-                    val j = res.substringAfter('{', "").substringBeforeLast('}', "")
-                    if (j.isNotBlank()) {
-                        val o = JSONObject("{" + j + "}")
-                        val shop = o.optString("store").ifBlank { o.optString("store_name") }
-                        lastAddedSummary = (o.optString("title") + " " + o.optString("specification") + " " + shop).trim()
-                        lastAddedAt = System.currentTimeMillis()
-                        LogBus.log("购物：记录刚加购的商品摘要 -> " + lastAddedSummary)
-                    }
+                // 摘要来自 Shopping.verifyInCart 的实际核对结果（购物车证据 + 详情页标题），不依赖回包格式
+                val summary = Shopping.lastAddedSummary.ifBlank { Shopping.lastDetailTitle }
+                if (summary.isNotBlank()) {
+                    lastAddedSummary = summary
+                    lastAddedAt = System.currentTimeMillis()
+                    LogBus.log("购物：记录刚加购的商品摘要 -> " + lastAddedSummary.take(120))
                 }
             }
             // 这一轮购物已经完成：建议（“要不要顺手买螺母”）当时只是提醒，别让它挂到下一句被误当成同意
