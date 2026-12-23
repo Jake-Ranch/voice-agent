@@ -60,6 +60,7 @@ class AgentService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        instance = this@AgentService
         if (intent?.action == ACTION_STOP) {
             isRunning = false
             stopSelf()
@@ -89,6 +90,7 @@ class AgentService : Service() {
     }
 
     override fun onDestroy() {
+        if (instance === this@AgentService) instance = null
         isRunning = false
         runCatching { TeachOverlay.hide() }
         TeachRecorder.cancel()
@@ -304,8 +306,12 @@ class AgentService : Service() {
         // 正在等主人回答追问（提问后自动开麦那 12 秒）：这时收到的文字/语音直接当答案，
         // 不要再并发执行一遍完整指令（否则会丢上下文、两路打架）
         pendingAnswer?.let { w ->
-            if (!w.isCompleted) w.complete(bare)
-            return
+            if (!w.isCompleted) {
+                w.complete(bare)
+                return
+            }
+            // 已完成却还挂着：属于异常残留，清掉后继续按正常指令处理
+            if (pendingAnswer === w) pendingAnswer = null
         }
         // 示教命名：刚录完，这一句就是动作名字（不再当普通指令解析）
         if (pendingTeachSeq > 0L) {
@@ -364,6 +370,31 @@ class AgentService : Service() {
             speak(if (ok) "点了" else "点不了")
             return
         }
+        // 调试：滑动（滑动 0.5,0.68,0.5,0.32 用比例；滑动 540,1600,540,800 用像素）
+        Regex("^(?:滑动|滑)\\s*([0-9.]+)[,，\\s]+([0-9.]+)[,，\\s]+([0-9.]+)[,，\\s]+([0-9.]+)$").find(cmd.trim())?.let { m ->
+            val h = HandsService.instance
+            val nums = m.groupValues.drop(1).map { it.toFloatOrNull() ?: 0f }
+            if (h != null) {
+                if (nums.all { it <= 1f }) h.swipe(nums[0], nums[1], nums[2], nums[3])
+                else {
+                    val (w, hh2) = h.screenSize()
+                    h.swipe(nums[0] / w, nums[1] / hh2, nums[2] / w, nums[3] / hh2)
+                }
+            }
+            LogBus.log("调试滑动：" + nums)
+            speak("滑了")
+            return
+        }
+        // 调试：找字（日志里打出文字/描述节点的位置，配合 读屏/坐标 排查）
+        Regex("^找字\\s*(.+)$").find(cmd.trim())?.let { m ->
+            val t = m.groupValues[1].trim()
+            val h = HandsService.instance
+            val r1 = h?.boundsOfText(t)
+            val r2 = h?.boundsOfDescContains(t)
+            LogBus.log("找字「" + t + "」文本=" + (r1?.toShortString() ?: "无") + " 描述=" + (r2?.toShortString() ?: "无"))
+            speak("找了")
+            return
+        }
         // 万能退路：返回 / 回桌面（卡在任何界面都能用）
         val hh = HandsService.instance
         if (cmd.trim() in listOf("返回", "后退", "退回去", "返回上一页", "退出来")) {
@@ -387,54 +418,95 @@ class AgentService : Service() {
             speak(if (ok2) "打好了" else "打不进去")
             return
         }
+        // 急停 / 取消：必须先于所有 pending 分支，否则「停」「取消」会被当规格拼进搜索词
+        if (bare in listOf("取消", "取消吧", "取消任务", "算了", "不买了", "不要了", "别买了", "不了", "不用了")) {
+            clearPendingContext()
+            abortFlag = true
+            speak("好，取消了")
+            StateBus.set(StateBus.State.IDLE)
+            return
+        }
+        if (bare in listOf("停", "停止", "停下", "停下来", "别动", "暂停", "别操作了") ||
+            bare.contains("别操作了") || bare.contains("停下")
+        ) {
+            clearPendingContext()
+            abortFlag = true
+            lastReply = "好，停下来了"
+            speak("好，停下来了")
+            return
+        }
+        // 没有挂着的购物追问、这句又不像购物：清掉可能泄漏的强制搜索词（免得下一次购物被旧合并词劫持）
+        if (shopForcedQuery != null && !Shopping.looksLikeShopping(cmd) && pendingShopClarify == null) {
+            shopForcedQuery = null
+        }
         // 上一轮在问怎么去（开车/公交）
         pendingRouteDest?.let { dest ->
-            val mode = Skills.detectTravelMode(cmd)
-            if (mode != null) {
+            val expired = System.currentTimeMillis() - pendingRouteAt > 120_000
+            val mode = if (expired) null else Skills.detectTravelMode(cmd)
+            val answerLike = isClarifyAnswer(bare) || bare.length <= 20
+            if (!expired && mode != null && answerLike) {
                 val lat = pendingRouteLat
                 val lon = pendingRouteLon
                 pendingRouteDest = null
+                pendingRouteLat = null
+                pendingRouteLon = null
+                pendingRouteAt = 0L
                 routeAnswer(dest, lat, lon, mode)
                 return
             }
+            // 不是回答（或已过期）：清掉路线上下文，继续当普通指令处理，避免旧目的地长期串用
+            pendingRouteDest = null
+            pendingRouteLat = null
+            pendingRouteLon = null
+            pendingRouteAt = 0L
         }
-        // 上一轮在问规格
+        // 上一轮在问规格：只有像回答的短句才当答案；不像回答就清态按新指令处理
         pendingShopClarify?.let { s ->
             val parts = s.split("|")
-            if (parts.size == 2) {
+            pendingShopClarify = null
+            if (parts.size == 2 && isClarifyAnswer(bare)) {
                 val app = parts[0]
                 val q = parts[1]
-                pendingShopClarify = null
                 if (q.contains("手机壳") || q.contains("钢化膜")) {
-                    MemoryStore.remember(this, "[偏好] 手机型号 = " + cmd)
-                    LogBus.log("记住手机型号：" + cmd)
+                    val model = extractPhoneModel(cmd)
+                    if (model.isNotBlank()) {
+                        MemoryStore.remember(this, "[偏好] 手机型号 = " + model)
+                        LogBus.log("记住手机型号：" + model)
+                    }
                 }
                 // 上一轮已经确认过的词必须保留：直接拼接，不再交给模型重抽（不然「十字」这种会被丢掉）
                 val merged = mergeQueryParts(q, cmd)
                 shopForcedQuery = merged
+                lastShopApp = app
+                lastShopQuery = merged
+                lastShopAt = System.currentTimeMillis()
                 LogBus.log("购物：追问合并 -> " + merged)
                 handleCommand("在" + app + "买" + merged)
                 return
             }
-            pendingShopClarify = null
+            LogBus.log("购物：追问未答（" + bare + "），按新指令处理")
         }
-        // 上一轮在问"有没有实物"
+        // 上一轮在问"有没有实物"：只有明确说有/没有才当答案，其余清态按新指令处理
         pendingShopAsk?.let { s ->
             val parts = s.split("|")
-            if (parts.size == 3) {
+            pendingShopAsk = null
+            if (parts.size == 3 && isClarifyAnswer(bare)) {
                 val app = parts[0]
                 val q = parts[1]
                 val spec = parts[2]
-                val no = cmd.contains("没有") || cmd.contains("不在") || cmd.contains("没用")
-                pendingShopAsk = null
+                val no = Regex("没有|不在|没在|没实物|手里没|没用|没有啊|没").containsMatchIn(cmd)
+                val has = Regex("有实物|在手边|手边有|有啊|有的|在的|有").containsMatchIn(cmd)
                 if (no) {
-                    handleCommand("在" + app + "买" + q + (if (spec.isNotBlank()) " " + spec else ""))
-                } else {
-                    handleCommand("在" + app + "拍照搜同款" + q)
+                    val clean = (q + " " + spec).replace("同款", "").replace("拍照搜", "").trim()
+                    handleCommand("在" + app + "买" + clean)
+                    return
                 }
-                return
+                if (has) {
+                    handleCommand("在" + app + "拍照搜同款" + q)
+                    return
+                }
             }
-            pendingShopAsk = null
+            LogBus.log("购物：实物追问未答（" + bare + "），按新指令处理")
         }
         // 上一轮买完/正在买时补一句规格（如「十字的」）：并进上一轮搜索词重新搜，别当新指令让模型乱点
         val la = lastShopApp
@@ -442,6 +514,21 @@ class AgentService : Service() {
         if (la != null && lq != null && System.currentTimeMillis() - lastShopAt < 240_000 &&
             looksLikeShopAddOn(bare)
         ) {
+            // 刚加的这件如果已经满足补充要求，就别重复加购（例如已经买了十字的，又补一句「十字的」）
+            val addedSummary = lastAddedSummary
+            if (addedSummary.isNotBlank() && System.currentTimeMillis() - lastAddedAt < 300_000) {
+                val addonKey = cleanSpecToken(bare)
+                val v = SpecMatch.titleVerdict(addedSummary + " " + lq, listOf(bare))
+                val literalHit = addonKey.isNotBlank() && addedSummary.contains(addonKey, ignoreCase = true)
+                if (v.state != SpecMatch.TitleMatchState.MISMATCH &&
+                    (v.state == SpecMatch.TitleMatchState.MATCH || literalHit)
+                ) {
+                    lastShopAt = System.currentTimeMillis()
+                    LogBus.log("购物：补充「" + bare + "」已被刚加的货满足（" + addedSummary.take(40) + "），不重复购买")
+                    speak("刚才加进购物车的那件已经是「" + addonKey + "」的了，不用再买一遍。购物车里核对到的是：" + addedSummary.take(50))
+                    return
+                }
+            }
             val merged = mergeQueryParts(lq, bare)
             lastShopQuery = merged
             lastShopAt = System.currentTimeMillis()
@@ -450,28 +537,37 @@ class AgentService : Service() {
             handleCommand("在" + la + "买" + merged)
             return
         }
-        // 上一轮给过秘书建议，这一轮看主人同不同意
+        // 上一轮给过秘书建议，这一轮看主人同不同意：只接受很短的明确回答（「要」「不用」「好的」「一起买」…）；
+        // 长句/别的指令一律清掉建议状态再按新指令处理（之前把「我这里去紫金港正门要多久」当成同意）
+        val adviceFresh = System.currentTimeMillis() - pendingAdviceAt < 180_000
         pendingAdviceKey?.let { key ->
-            val yes = cmd.contains("要") || cmd.contains("加") || cmd.contains("好") || cmd.contains("可以")
-            val no = cmd.contains("不用") || cmd.contains("不要") || cmd.contains("算了")
-            if (yes && !no) {
-                MemoryStore.remember(this, "[建议] " + key + " = 接受")
-                val extra = pendingAdviceExtra
-                val app = pendingAdviceApp
-                val q = pendingAdviceQuery
-                pendingAdviceKey = null
-                speak("好，我一起找")
-                if (extra.isNotBlank() && q.isNotBlank()) {
-                    handleCommand("帮我在" + app + "买" + q + "和" + extra)
+            val shortAnswer = bare.length <= 8
+            val neg = Regex("不用|不要|不需要|不想要|没必要|算了|不加|别|不了|不必|不配").containsMatchIn(bare)
+            val pos = Regex("^(要|好|好的|可以|行|嗯|对|是|加|买|配|一起|带上|带|来一)").containsMatchIn(bare)
+            if (adviceFresh && shortAnswer && (neg || pos)) {
+                if (pos && !neg) {
+                    MemoryStore.remember(this, "[建议] " + key + " = 接受")
+                    val extra = pendingAdviceExtra
+                    val app = pendingAdviceApp
+                    val q = pendingAdviceQuery
+                    pendingAdviceKey = null
+                    speak("好，我一起找")
+                    if (extra.isNotBlank()) {
+                        val baseQ = mergeQueryParts(lastShopQuery ?: q, extra)
+                        shopForcedQuery = baseQ
+                        handleCommand("帮我在" + app + "买" + baseQ)
+                    }
+                    return
                 }
-                return
+                if (neg) {
+                    MemoryStore.remember(this, "[建议] " + key + " = 拒绝")
+                    pendingAdviceKey = null
+                    speak("好，不要就不加")
+                    return
+                }
             }
-            if (no) {
-                MemoryStore.remember(this, "[建议] " + key + " = 拒绝")
-                pendingAdviceKey = null
-                speak("好，不要就不加")
-                return
-            }
+            // 没回答建议：清掉，按新指令处理
+            pendingAdviceKey = null
         }
         // 上一轮在问"要不要改习惯"
         pendingHabitChange?.let { (kind, old, new) ->
@@ -489,6 +585,8 @@ class AgentService : Service() {
                 speak("好，还是用「" + old + "」")
                 return
             }
+            // 没回答习惯变更：清掉，别让旧问题挂到下一次
+            pendingHabitChange = null
         }
         // 上一轮在问"习惯用哪个应用"
         pendingHabitKind?.let { kind ->
@@ -521,6 +619,9 @@ class AgentService : Service() {
                 speak("那你平时用哪个应用开空调？说个名字，我记下来")
                 return
             }
+            // 没回答：清掉，免得残留到下一句
+            pendingHabitKind = null
+            pendingHabitCmd = null
         }
         // 上一轮问过"上午还是下午"，这一轮先看是不是在回答
         pendingAmbiguous?.let { (orig, h) ->
@@ -535,6 +636,8 @@ class AgentService : Service() {
                 handleCommand(fixed)
                 return
             }
+            // 没说是上午还是下午：清掉，按新指令处理
+            pendingAmbiguous = null
         }
         // 带钟点的操作（开空调/预约/定时）没说上午下午，就先问清楚
         val ambiguous = ambiguousHour(cmd)
@@ -658,6 +761,7 @@ class AgentService : Service() {
         }
         if (cmd.contains("读屏") || cmd == "dump") {
             val t = HandsService.instance?.dumpText().orEmpty()
+            runCatching { java.io.File(filesDir, "last_dump.txt").writeText(t) }
             LogBus.log("读屏(" + t.length + "字)：" + t.take(2000))
             speak("屏幕文字共 " + t.length + " 字，已写入日志")
             return
@@ -778,7 +882,9 @@ class AgentService : Service() {
         val looksTaxi = cmd.contains("打车") || cmd.contains("滴滴") || lower.contains("didi") ||
             cmd.contains("叫车") || cmd.contains("叫辆") || cmd.contains("叫一辆") ||
             cmd.contains("专车") || cmd.contains("出租车") || cmd.contains("网约车")
-        val looksTransit = cmd.contains("地铁") || cmd.contains("公交") || cmd.contains("怎么去") || cmd.contains("要多久")
+        val looksTransit = cmd.contains("地铁") || cmd.contains("公交") || cmd.contains("怎么去") || cmd.contains("要多久") ||
+            cmd.contains("开车") || cmd.contains("驾车") || cmd.contains("自驾") || cmd.contains("步行") ||
+            cmd.contains("走路") || cmd.contains("骑行") || cmd.contains("怎么走")
         // 语音撤回：把上一句放回输入框，主人可以二次修改
         if (cmd.contains("撤回") && (cmd.contains("刚刚") || cmd.contains("刚才") || cmd.contains("上一句") || cmd.contains("说错"))) {
             // 跳过「撤回…」这句本身，取它前面那句
@@ -932,6 +1038,7 @@ class AgentService : Service() {
                 pendingRouteDest = dest
                 pendingRouteLat = lat
                 pendingRouteLon = lon
+                pendingRouteAt = System.currentTimeMillis()
                 askThenListen("去" + dest + "你是想开车去，还是坐公交地铁？")
                 return true
             }
@@ -963,7 +1070,7 @@ class AgentService : Service() {
         // 购物：淘宝/天猫/京东/拼多多（只加购物车，绝不代付款）
         if (Shopping.looksLikeShopping(cmd)) {
             val intent = Shopping.parse(cmd, apiKey())
-                ?: return "没听清要买什么，再说一次"
+                ?: run { shopForcedQuery = null; return "没听清要买什么，再说一次" }
             // 手机壳/钢化膜必须知道机型，否则买回来装不上
             val knownInfo = MemoryStore.all(this).joinToString("；") { it.text }.take(300)
             val brief = Understand.brief(apiKey(), cmd, intent.appName, knownInfo)
@@ -971,6 +1078,10 @@ class AgentService : Service() {
             if (forcedQuery != null) shopForcedQuery = null
             if (forcedQuery == null && brief != null && brief.ask != null) {
                 pendingShopClarify = intent.appName + "|" + brief.query
+                // 本轮候选先记进 lastShop：就算追问超时，50 秒内补一句「十字的」也还能接上（只认本轮，不串上一轮）
+                lastShopApp = intent.appName
+                lastShopQuery = brief.query
+                lastShopAt = System.currentTimeMillis()
                 askThenListen(brief.ask)
                 return ""
             }
@@ -999,18 +1110,26 @@ class AgentService : Service() {
                 Regex("黑|白|红|蓝|绿|灰|粉|M\\d|\\d+\\s*(mm|cm|码|号)").find(cmd) == null
             if (bare) {
                 pendingShopClarify = intent.appName + "|" + intent.query
+                lastShopApp = intent.appName
+                lastShopQuery = shopQuery
+                lastShopAt = System.currentTimeMillis()
                 askThenListen("你要的" + intent.query + "有什么要求吗？比如颜色、规格、价位，说一句我就去搜")
                 return ""
             }
             // 拍照搜同款必须先问：手边有没有实物？没实物就该按名字搜
             if (intent.cameraFirst && !cmd.contains("拍照搜")) {
                 pendingShopAsk = intent.appName + "|" + intent.query + "|" + intent.specs
+                lastShopApp = intent.appName
+                lastShopQuery = shopQuery
+                lastShopAt = System.currentTimeMillis()
                 askThenListen("你手边有这个东西的实物吗？有的话我开拍照搜同款；没有我就按名字搜")
                 return ""
             }
             lastShopApp = intent.appName
             lastShopQuery = shopQuery
             lastShopAt = System.currentTimeMillis()
+            lastAddedSummary = ""
+            lastAddedAt = 0L
             announce("去" + intent.appName + "找「" + shopQuery + "」")
             val answered = { k: String ->
                 MemoryStore.all(this).any { it.text.startsWith("[建议] " + k) }
@@ -1021,6 +1140,7 @@ class AgentService : Service() {
                 ?.let { adv ->
                 LogBus.log("秘书提醒：" + adv.text)
                 pendingAdviceKey = adv.key
+                pendingAdviceAt = System.currentTimeMillis()
                 pendingAdviceExtra = adv.extra
                 pendingAdviceApp = intent.appName
                 pendingAdviceQuery = intent.query
@@ -1043,6 +1163,21 @@ class AgentService : Service() {
                     }
                 },
             )
+            if (res.contains("已经加进购物车")) {
+                runCatching {
+                    val j = res.substringAfter('{', "").substringBeforeLast('}', "")
+                    if (j.isNotBlank()) {
+                        val o = JSONObject("{" + j + "}")
+                        val shop = o.optString("store").ifBlank { o.optString("store_name") }
+                        lastAddedSummary = (o.optString("title") + " " + o.optString("specification") + " " + shop).trim()
+                        lastAddedAt = System.currentTimeMillis()
+                        LogBus.log("购物：记录刚加购的商品摘要 -> " + lastAddedSummary)
+                    }
+                }
+            }
+            // 这一轮购物已经完成：建议（“要不要顺手买螺母”）当时只是提醒，别让它挂到下一句被误当成同意
+            pendingAdviceKey = null
+            pendingAdviceAt = 0L
             speak(res)
             // 已经自己说完并执行完了，返回空串让上层别再重复播报
             return ""
@@ -1780,61 +1915,93 @@ class AgentService : Service() {
      */
     private suspend fun askThenListen(question: String) {
         stopBargeIn()   // 问问题的时候别开打断监听，否则它会把问题自己听进去
-        // 从提问一开始就允许用文字回答（不用等录音开始）
+        // 从提问一开始就允许用文字回答（submitText 会直接完成这个 waiter，不进 textQueue）
         val waiter = kotlinx.coroutines.CompletableDeferred<String>()
         pendingAnswer = waiter
-        ChatBus.agent(question)
-        LogBus.log("追问：" + question)
-        if (::speaker.isInitialized && speaker.isReady) speaker.speak(question) else toast(question)
-        var waited = 0
-        while (::speaker.isInitialized && speaker.isReady && speaker.speaking && waited < 120) {
-            kotlinx.coroutines.delay(150)
-            waited++
+        var answered = false
+        try {
+            ChatBus.agent(question)
+            LogBus.log("追问：" + question)
+            if (::speaker.isInitialized && speaker.isReady) speaker.speak(question) else toast(question)
+            var waited = 0
+            while (::speaker.isInitialized && speaker.isReady && speaker.speaking && waited < 120) {
+                kotlinx.coroutines.delay(150)
+                waited++
+            }
+            // 问题还没念完就有人用文字答了：不用再开麦
+            var typed = if (waiter.isCompleted) runCatching { waiter.getCompleted() }.getOrNull() else null
+            var heard: String? = null
+            if (typed.isNullOrBlank()) {
+                StateBus.set(StateBus.State.LISTENING)
+                StateBus.partialText = ""
+                startListeningIndicator()
+                // 首句最多等 12 秒（默认 8 秒太短：听完问题再想一下就会超时判没听清）
+                val wav = recordUtterance(maxIdleSeconds = 12, partial = true, silenceOverride = 2_500L, firstSpeechTimeoutMs = 12_000)
+                stopListeningIndicator()
+                heard = wav?.let { LocalAsr.transcribe(it) }?.trim()
+                typed = if (waiter.isCompleted) runCatching { waiter.getCompleted() }.getOrNull() else null
+            }
+            // 文字回答优先（意图最明确），没有再用语音识别
+            val ans = typed?.takeIf { it.isNotBlank() } ?: heard?.takeIf { it.isNotBlank() }
+            LogBus.log("追问回答：" + (ans ?: "") + (if (!typed.isNullOrBlank()) "（文字回答）" else ""))
+            if (ans.isNullOrBlank()) {
+                // 没回答：清掉这一轮挂着的追问状态，免得下一句被旧查询污染。
+                // 但保留本轮购物候选（lastShop*）60 秒，主人稍后补一句「十字的」还能接上。
+                clearPendingContext(keepShop = true)
+                speak("没听清，再说一次「小悉小悉」")
+                StateBus.set(StateBus.State.IDLE)
+                return
+            }
+            pendingAnswer = null
+            answered = true
+            ChatBus.user(ans)
+            // 回答后要跑长流程（搜索/加购）：重新打开打断监听，主人随时能喊「小悉小悉」停下
+            startBargeIn()
+            handleCommand(ans)
+        } finally {
+            if (pendingAnswer === waiter) pendingAnswer = null
+            // 被取消/异常中断：把挂着的追问状态清干净（否则会变成僵尸 waiter，之后所有指令被吞）
+            if (!answered) clearPendingContext(keepShop = true)
         }
-        StateBus.set(StateBus.State.LISTENING)
-        StateBus.partialText = ""
-        startListeningIndicator()
-        val wav = recordUtterance(maxIdleSeconds = 12, partial = true, silenceOverride = 2_500L)
-        stopListeningIndicator()
-        val heard = wav?.let { LocalAsr.transcribe(it) }?.trim()
-        val typed = if (waiter.isCompleted) runCatching { waiter.getCompleted() }.getOrNull() else null
-        pendingAnswer = null
-        val ans = heard?.takeIf { it.isNotBlank() } ?: typed
-        LogBus.log("追问回答：" + (ans ?: "") + (if (typed != null) "（文字回答）" else ""))
-        if (ans.isNullOrBlank()) {
-            // 没回答：把这一轮挂着的追问状态清掉，免得下一句被旧查询污染（之前出现过「十字」串到下一次）
-            pendingShopClarify = null
-            pendingShopAsk = null
-            pendingRouteDest = null
-            pendingAdviceKey = null
-            speak("没听清，再说一次「小悉小悉」")
-            StateBus.set(StateBus.State.IDLE)
-            return
-        }
-        ChatBus.user(ans)
-        handleCommand(ans)
     }
 
     /** 上次说"现在我将查看屏幕"的时间，避免连说两遍。 */
     @Volatile private var lastLookAnnounceAt = 0L
 
-    /** 提问后等回答：文字指令可直接当答案（由 handleCommand 完成这个 Deferred）。 */
+    /** 提问后等回答：文字指令可直接当答案（由 handleCommand / tryAnswerPending 完成这个 Deferred）。 */
     @Volatile private var pendingAnswer: kotlinx.coroutines.CompletableDeferred<String>? = null
+
+    /** 文字入口用：有挂着的追问就把这句话直接作为答案交给 waiter。 */
+    fun tryAnswerPending(text: String): Boolean {
+        val w = pendingAnswer ?: return false
+        if (w.isCompleted) return false
+        w.complete(text.trim())
+        LogBus.log("追问：收到文字回答（" + text.trim().take(20) + "）")
+        return true
+    }
 
     /** 追问回答后强制使用的购物搜索词（保住已确认的限定词）。 */
     @Volatile private var shopForcedQuery: String? = null
+
+    @Volatile private var pendingAdviceAt: Long = 0L
 
     /** 最近一次购物（app / 搜索词 / 时间）：让「十字的」这种补充并进上一轮。 */
     @Volatile private var lastShopApp: String? = null
     @Volatile private var lastShopQuery: String? = null
     @Volatile private var lastShopAt: Long = 0L
 
-    /** 判断是不是对上一轮购物的补充（短句 + 规格/颜色/型号词）。 */
+    /** 刚加进购物车的商品摘要（标题/规格/店铺）+ 时间：判断补充要求是否已满足、避免重复加购。 */
+    @Volatile private var lastAddedSummary: String = ""
+    @Volatile private var lastAddedAt: Long = 0L
+
+    /** 判断是不是对上一轮购物的补充（短句 + 明确的规格/颜色/材质/型号词；裸的「…的」不算）。 */
     private fun looksLikeShopAddOn(cmd: String): Boolean {
         val c = cmd.trim().trimEnd('。', '！', '!', '，', ',')
         if (c.isEmpty() || c.length > 12) return false
         if (c in listOf("返回", "退出来", "取消", "不用了", "算了", "好的", "好", "停", "停下", "不用", "不是", "对", "是的", "啊", "嗯")) return false
-        if (c.endsWith("的") || c.endsWith("款") || c.endsWith("那种")) return true
+        // 开头像新指令动词的，不当补充（「打开小米」「买黑色的」等）
+        val verbs = listOf("打开", "关闭", "查看", "查", "发", "搜", "买", "提醒", "设置", "播放", "放", "回", "去", "帮", "给", "看", "打", "导", "叫", "定", "记", "连", "删", "清", "换", "开", "关")
+        if (verbs.any { c.startsWith(it) }) return false
         val kw = listOf("十字", "一字", "内六角", "梅花", "沉头", "圆头", "平头", "盘头", "半圆", "不锈钢", "镀锌", "碳钢",
             "黑色", "白色", "银色", "金色", "红色", "蓝色", "绿色", "粉色", "灰色",
             "加长", "包邮", "mm", "毫米", "厘米", "寸", "号", "苹果", "华为", "小米", "红米", "荣耀", "iphone",
@@ -1844,12 +2011,36 @@ class AgentService : Service() {
             Regex("\\d+\\s*(?:mm|毫米|厘米|寸|号|v|mah)", RegexOption.IGNORE_CASE).containsMatchIn(c)
     }
 
-    /** 把追加词拼进搜索词：同义重复（20mm / 20毫米）只留一个。 */
+    /** 是不是在回答上一轮的追问（短句/带规格词，且不像一条完整的新指令）。 */
+    private fun isClarifyAnswer(cmd: String): Boolean {
+        val c = cmd.trim()
+        if (c.isEmpty() || c.length > 24) return false
+        val verbs = listOf("打开", "关闭", "查看", "查一下", "查查", "发微信", "发消息", "发", "搜", "买", "提醒", "设置", "播放", "放", "回", "去", "帮", "给", "看", "打", "导", "叫", "定", "记", "连", "删", "清", "换", "开", "关")
+        return verbs.none { c.startsWith(it) }
+    }
+
+    /** 从「我用的是红米K70」这类回答里只抽机型，别把整句存进记忆/搜索词。 */
+    private fun extractPhoneModel(text: String): String {
+        val m = Regex("(?i)(红米\\s*[a-z0-9]+|小米\\s*[a-z0-9]*\\d+[a-z0-9]*|华为\\s*[a-z0-9]+|荣耀\\s*[a-z0-9]+|iphone\\s*\\d+[a-z0-9 ]*|苹果\\s*\\d+[a-z0-9 ]*|note\\s*\\d+[a-z0-9 ]*|mate\\s*\\d+[a-z0-9 ]*|p\\d+[a-z0-9]*|k\\d+[a-z0-9]*|reno\\s*\\d+[a-z0-9]*|vivo\\s*[a-z0-9]+|oppo\\s*[a-z0-9]+|一加\\s*[a-z0-9]+|三星\\s*[a-z0-9]+|真我\\s*[a-z0-9]+)")
+            .find(text)?.value?.trim().orEmpty()
+        return m
+    }
+
+    /** 去掉口语填充词和结尾的「的」： 「我要十字的」→「十字」，「20毫米的」→「20毫米」。 */
+    private fun cleanSpecToken(raw: String): String {
+        var s = raw.trim().trimEnd('的', '。', '，', ',', '！', '!', ' ')
+        s = s.replace(Regex("^(我要|我想要|想要|要|买|来|换成|换|改成|改|就|还是|然后|再|那个|这种|那种)"), "").trim()
+        s = s.replace(Regex("(那种|这种|的)$"), "").trim()
+        return s
+    }
+
+    /** 把追加词拼进搜索词：同义重复（20mm / 20毫米 / 20毫米的）只留一个；已存在的词不重复加。 */
     private fun mergeQueryParts(base: String, extra: String): String {
         var out = base.trim()
-        val tokens = extra.trim().split(Regex("[\\s,，、;；/]+")).filter { it.isNotBlank() }
+        val tokens = extra.trim().split(Regex("[\\s,，、;；/]+")).map { cleanSpecToken(it) }.filter { it.isNotBlank() }
         for (t in tokens) {
-            if (out.contains(t)) continue
+            // 整词已存在才算重复（避免子串误吞：M3 不能被 M30 吞掉）
+            if ((" " + out + " ").contains(" " + t + " ")) continue
             val num = Regex("(\\d+(?:\\.\\d+)?)").find(t)?.groupValues?.get(1)
             val isMm = t.endsWith("mm", true) || t.endsWith("毫米")
             if (num != null && isMm && (out.contains(num + "mm", true) || out.contains(num + "毫米"))) continue
@@ -1858,10 +2049,38 @@ class AgentService : Service() {
         return out
     }
 
+    /** 清掉所有挂着的追问/补充状态；keepShop=true 时保留本轮购物候选（lastShop*）供稍后补规格。 */
+    private fun clearPendingContext(keepShop: Boolean = false) {
+        pendingShopClarify = null
+        pendingShopAsk = null
+        pendingRouteDest = null
+        pendingRouteLat = null
+        pendingRouteLon = null
+        pendingRouteAt = 0L
+        pendingAdviceKey = null
+        pendingAdviceAt = 0L
+        pendingAdviceExtra = ""
+        pendingAdviceApp = ""
+        pendingAdviceQuery = ""
+        pendingHabitChange = null
+        pendingHabitKind = null
+        pendingHabitCmd = null
+        pendingAmbiguous = null
+        shopForcedQuery = null
+        if (!keepShop) {
+            lastShopApp = null
+            lastShopQuery = null
+            lastShopAt = 0L
+            lastAddedSummary = ""
+            lastAddedAt = 0L
+        }
+    }
+
     /** 等主人回答出行方式：要查路线到哪。 */
     @Volatile private var pendingRouteDest: String? = null
     @Volatile private var pendingRouteLat: Double? = null
     @Volatile private var pendingRouteLon: Double? = null
+    @Volatile private var pendingRouteAt: Long = 0L
 
     /** 按指定出行方式查路线并播报。 */
     private suspend fun routeAnswer(dest: String, lat: Double?, lon: Double?, mode: String): Boolean {
@@ -2417,6 +2636,7 @@ class AgentService : Service() {
             while (System.currentTimeMillis() - startAt < maxIdleSeconds * 1000L) {
                 if (abortFlag) break
                 if (triggerPending) break
+                if (pendingAnswer?.isCompleted == true) break
                 if (textQueue.isNotEmpty()) break
                 // 非阻塞读：以前用阻塞读，麦克风被别的应用抢走时会永远卡在这里，
                 // 表现就是"突然不理人了"。
@@ -2559,6 +2779,10 @@ class AgentService : Service() {
     }
 
     companion object {
+        /** 当前服务实例：让 submitText 这类静态入口能把文字直接交给「等回答」的追问。 */
+        @Volatile
+        var instance: AgentService? = null
+
         private const val CHANNEL = "voice_agent"
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP = "io.github.jakeranch.voiceagent.STOP"
@@ -2623,6 +2847,8 @@ class AgentService : Service() {
 
         fun submitText(text: String) {
             if (text.isBlank()) return
+            // 正在等追问回答：文字直接当答案，不进队列（否则要等主循环、还会被当新指令再跑一遍）
+            if (instance?.tryAnswerPending(text) == true) return
             // 气泡由 handleCommand 统一加，这里再加会显示两遍
             textQueue.add(text)
         }

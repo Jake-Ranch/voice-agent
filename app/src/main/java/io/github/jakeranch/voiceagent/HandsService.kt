@@ -106,7 +106,7 @@ class HandsService : AccessibilityService() {
     }
 
     private fun collect(node: AccessibilityNodeInfo, sb: StringBuilder, depth: Int) {
-        if (depth > 25 || sb.length > 12000) return
+        if (depth > 30 || sb.length > 20000) return
         val text = node.text?.toString()?.trim()?.replace('\n', ' ')
         val desc = node.contentDescription?.toString()?.trim()?.replace('\n', ' ')
         val id = node.viewIdResourceName?.substringAfterLast('/').orEmpty()
@@ -198,7 +198,7 @@ class HandsService : AccessibilityService() {
         if (fragment.isBlank()) return false
         val hit = ArrayList<AccessibilityNodeInfo>()
         fun walk(n: AccessibilityNodeInfo, d: Int) {
-            if (d > 10 || hit.size >= 8) return
+            if (d > 25 || hit.size >= 8) return
             val t = n.text?.toString().orEmpty()
             val c = n.contentDescription?.toString().orEmpty()
             if (n.isVisibleToUser && (t.contains(fragment) || c.contains(fragment))) hit.add(n)
@@ -226,7 +226,7 @@ class HandsService : AccessibilityService() {
         if (text.isBlank()) return false
         var hit = false
         fun walk(n: AccessibilityNodeInfo, d: Int) {
-            if (hit || d > 10) return
+            if (hit || d > 25) return
             val t = n.text?.toString()?.trim().orEmpty()
             val c = n.contentDescription?.toString()?.trim().orEmpty()
             if (n.isVisibleToUser && (t == text || c == text)) { hit = true; return }
@@ -243,7 +243,7 @@ class HandsService : AccessibilityService() {
         if (text.isBlank()) return false
         val hits = ArrayList<AccessibilityNodeInfo>()
         fun walk(n: AccessibilityNodeInfo, d: Int) {
-            if (d > 10 || hits.size >= 6) return
+            if (d > 25 || hits.size >= 8) return
             val t = n.text?.toString()?.trim().orEmpty()
             val c = n.contentDescription?.toString()?.trim().orEmpty()
             if (n.isVisibleToUser && (match(t) || match(c))) hits.add(n)
@@ -251,7 +251,12 @@ class HandsService : AccessibilityService() {
         }
         roots().forEach { walk(it, 0) }
         for (n in hits) if (n.isClickable && clickNode(n)) return true
-        for (n in hits) if (clickNode(n)) return true
+        // 不可点的文字节点：直接点它自己的可见中心。
+        // 以前是沿父级 ACTION_CLICK，但淘宝详情页底部按钮这类自绘控件会返回“成功”却没反应。
+        for (n in hits) {
+            val r = Rect(); n.getBoundsInScreen(r)
+            if (r.width() > 0 && r.height() > 0) return tapAt(r.exactCenterX(), r.exactCenterY())
+        }
         return false
     }
 
@@ -260,7 +265,7 @@ class HandsService : AccessibilityService() {
         if (fragment.isBlank()) return false
         val hits = ArrayList<AccessibilityNodeInfo>()
         fun walk(n: AccessibilityNodeInfo, d: Int) {
-            if (d > 10 || hits.size >= 8) return
+            if (d > 25 || hits.size >= 8) return
             val t = n.text?.toString().orEmpty()
             val c = n.contentDescription?.toString().orEmpty()
             if (n.isVisibleToUser && c.contains(fragment) && !(excludeText.isNotBlank() && t.contains(excludeText))) {
@@ -270,7 +275,10 @@ class HandsService : AccessibilityService() {
         }
         roots().forEach { walk(it, 0) }
         for (n in hits) if (n.isClickable && clickNode(n)) return true
-        for (n in hits) if (clickNode(n)) return true
+        for (n in hits) {
+            val r = Rect(); n.getBoundsInScreen(r)
+            if (r.width() > 0 && r.height() > 0) return tapAt(r.exactCenterX(), r.exactCenterY())
+        }
         return false
     }
 
@@ -330,21 +338,46 @@ class HandsService : AccessibilityService() {
     /** 屏幕尺寸（固定流程里算点击位置用）。 */
     fun screenSize(): Pair<Int, Int> = realScreen()
 
-    /** 找到含某段文字的节点并返回它的屏幕坐标范围。 */
+    /** 找到含某段文字的节点并返回它的屏幕坐标范围（所有窗口都找：淘宝列表/弹窗常在独立窗口）。 */
     fun boundsOfText(fragment: String): Rect? {
-        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
-        val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
-        queue.add(root)
-        var guard = 0
-        while (queue.isNotEmpty() && guard++ < 3000) {
-            val n = queue.removeFirst()
-            val t = n.text?.toString().orEmpty()
-            if (t.contains(fragment) && n.isVisibleToUser) {
-                val r = Rect()
-                n.getBoundsInScreen(r)
-                if (r.width() > 0 && r.height() > 0) return r
+        if (fragment.isBlank()) return null
+        val roots = roots()
+        for (root in roots) {
+            val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+            queue.add(root)
+            var guard = 0
+            while (queue.isNotEmpty() && guard++ < 4000) {
+                val n = queue.removeFirst()
+                val t = n.text?.toString().orEmpty()
+                if (t.contains(fragment) && n.isVisibleToUser) {
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    if (r.width() > 0 && r.height() > 0) return r
+                }
+                for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
             }
-            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        }
+        return null
+    }
+
+    /** 找到 contentDescription 含某段文字的节点范围（如淘宝详情页右上角「购物车，按钮」）。 */
+    fun boundsOfDescContains(fragment: String): Rect? {
+        if (fragment.isBlank()) return null
+        val roots = roots()
+        for (root in roots) {
+            val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+            queue.add(root)
+            var guard = 0
+            while (queue.isNotEmpty() && guard++ < 4000) {
+                val n = queue.removeFirst()
+                val c = n.contentDescription?.toString().orEmpty()
+                if (c.contains(fragment) && n.isVisibleToUser) {
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    if (r.width() > 0 && r.height() > 0) return r
+                }
+                for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+            }
         }
         return null
     }

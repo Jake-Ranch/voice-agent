@@ -341,7 +341,40 @@ object Skills {
         var price: String? = null
         var mins: String? = null
         val dump = h.dumpText()
-        price = Regex("(\\d{1,3}(?:\\.\\d+)?)\\s*元").find(dump)?.value
+        // 高德把预估价拆成多个文字节点：「预估 / 0 / .01 / - / 2 / .5 / 元」→ 拼成 0.01-2.5元；
+        // 不能直接用 X元 匹配，那样会抓到「最高优惠19.53元」。
+        fun priceFromDump(d: String): String? {
+            val lines = d.split("\n")
+            val start = lines.indexOfFirst {
+                it.replace(Regex("\\([0-9.]+,[0-9.]+\\)"), "").replace(Regex("#[^\\s]+"), "")
+                    .replace("[可点]", "").replace("[可输入]", "").trim() == "预估"
+            }
+            if (start >= 0) {
+                val sb = StringBuilder()
+                for (j in start + 1 until minOf(lines.size, start + 24)) {
+                    val label = lines[j].trim()
+                        .replace(Regex("\\([0-9.]+,[0-9.]+\\)"), "")
+                        .replace(Regex("#[^\\s]+"), "")
+                        .replace("[可点]", "").replace("[可输入]", "").trim()
+                    if (label == "元") break
+                    if (label.matches(Regex("[0-9.\\-–~]+"))) sb.append(label)
+                    else if (sb.isNotEmpty()) break
+                }
+                val s = sb.toString().trim()
+                if (s.matches(Regex("\\d+(?:\\.\\d+)?(?:\\s*[-–~]\\s*\\d+(?:\\.\\d+)?)?"))) return s + "元"
+            }
+            Regex("(\\d+(?:\\.\\d+)?)\\s*[-–~]\\s*(\\d+(?:\\.\\d+)?)\\s*元").find(d)?.let { return it.value }
+            Regex("预估[^\\n]{0,20}?(\\d+(?:\\.\\d+)?\\s*元)").find(d)?.let { return it.groupValues[1] }
+            return null
+        }
+        price = priceFromDump(dump)
+        if (price == null) {
+            // 单个价格兜底：排除「最高优惠 / 已减 / 券」这类金额
+            price = Regex("(\\d{1,3}(?:\\.\\d+)?)\\s*元").findAll(dump).firstOrNull { m ->
+                val pre = dump.substring(maxOf(0, m.range.first - 14), m.range.first)
+                !Regex("优惠|减|省|券|补贴|返|免").containsMatchIn(pre)
+            }?.value
+        }
         mins = Regex("(\\d{1,3})\\s*分钟").find(dump)?.value
         if (price == null && mins == null && key.isNotBlank()) {
             for (tryIdx in 0 until 3) {
@@ -349,12 +382,16 @@ object Skills {
                 val jpeg = h.screenshotJpeg(1080, 70) ?: continue
                     val ans = Vision.ask(
                     key, jpeg,
-                    "这是高德地图的打车页，底部有「立即打车」按钮。只回答底部的预估价格区间，例如「10.4-11.3元」。不要解释。",
+                    "这是高德地图的打车页，底部有「立即打车」按钮，左下角写着「预估 X-Y元」，旁边还有「最高优惠…元」不要读那个。" +
+                        "只回答预估价格区间，例如「10.4-11.3元」。不要解释。",
                 )?.trim()
                 LogBus.log("视觉读打车页：" + ans)
                 if (ans.isNullOrBlank()) continue
                 price = Regex("(\\d{1,3}(?:\\.\\d+)?)\\s*[-~到]\\s*(\\d{1,3}(?:\\.\\d+)?)\\s*元").find(ans)?.value
-                    ?: Regex("(\\d{1,3}(?:\\.\\d+)?)\\s*元").find(ans)?.value
+                    ?: Regex("(\\d{1,3}(?:\\.\\d+)?)\\s*元").findAll(ans).firstOrNull { m ->
+                        val pre = ans.substring(maxOf(0, m.range.first - 12), m.range.first)
+                        !Regex("优惠|减|省|券|补贴|返|免").containsMatchIn(pre)
+                    }?.value
                 mins = Regex("(\\d{1,3})\\s*分钟").find(ans)?.value
                 if (price != null || mins != null) break
             }
@@ -537,9 +574,13 @@ object Skills {
         return sb.toString()
     }
 
-    /** 出行方式：drive 驾车 / transit 公交地铁 / walk 步行 / bike 骑行。 */
+    /** 出行方式：drive 驾车 / transit 公交地铁 / walk 步行 / bike 骑行。否定说法（「不开车，坐地铁」）先剥掉再判。 */
     fun detectTravelMode(text: String): String? {
-        val t = text.lowercase()
+        var t = text.lowercase()
+        // 先去掉否定片段：「不开车」「不要坐公交」「不骑车」等
+        t = t.replace(Regex("(不|别|不要|不想|不用|不是)(自己)?(开车|驾车|自驾)"), " ")
+        t = t.replace(Regex("(不|别|不要|不想|不用|不是)(坐)?(公交|地铁|坐车)"), " ")
+        t = t.replace(Regex("(不|别|不要|不想|不用|不是)(步行|走路|走过去|骑车|骑行|自行车|单车)"), " ")
         if (t.contains("开车") || t.contains("自驾") || t.contains("驾车") || t.contains("自己开")) return "drive"
         if (t.contains("步行") || t.contains("走路") || t.contains("走过去")) return "walk"
         if (t.contains("骑行") || t.contains("骑车") || t.contains("自行车") || t.contains("单车")) return "bike"

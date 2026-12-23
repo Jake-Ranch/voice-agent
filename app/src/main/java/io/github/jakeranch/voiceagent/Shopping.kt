@@ -66,7 +66,7 @@ object Shopping {
                 LogBus.log("购物：补回定语 -> " + q)
             }
         }
-        if (specs.isBlank()) specs = cmd
+        // 注意：specs 为空就保持为空。以前这里兜底成整句 cmd，会被并进搜索词（「帮我买一包M3螺丝」进 query）
         // 同义重复（20mm / 20毫米）只留一个，避免搜索词变成「M3螺丝 20mm 十字 20毫米」
         val mm = Regex("(\\d+)\\s*mm", RegexOption.IGNORE_CASE).find(q)?.groupValues?.get(1)
         if (mm != null) {
@@ -84,6 +84,85 @@ object Shopping {
         return if (i >= 0 && j > i) s.substring(i, j + 1) else null
     }
 
+    // ───────────── 搜索结果页：按标题用 SpecMatch 直接挑（比只靠视觉看图可靠） ─────────────
+
+    private data class ResultCard(val label: String, val x: Float, val y: Float)
+
+    /** 从无障碍 dump 里解析商品卡片（形如「标题 5.90元 7000+人付款 (0.50,0.35) [可点]」）。 */
+    private fun parseResultCards(dump: String): List<ResultCard> {
+        val out = ArrayList<ResultCard>()
+        val re = Regex("^\\s*(.+?)\\s*\\((\\d+\\.\\d+),(\\d+\\.\\d+)\\)\\s*(?:#[^\\s]+\\s*)?\\[可点\\]\\s*$")
+        for (line in dump.split("\n")) {
+            val m = re.find(line) ?: continue
+            val label = m.groupValues[1].trim()
+            val x = m.groupValues[2].toFloatOrNull() ?: continue
+            val y = m.groupValues[3].toFloatOrNull() ?: continue
+            if (!label.contains("元") && !label.contains("¥")) continue
+            if (label.length < 8 || y < 0.15f || y > 0.97f) continue
+            if (label.contains("加入购物车") || label.contains("领券购买")) continue
+            out.add(ResultCard(label, x, y))
+        }
+        return out
+    }
+
+    /** 选最符合主人规格的一张卡：严格命中 > 含十字 > 含 M 直径 > 含螺丝；明确不符（内六角/M4/长度不对）直接跳过。 */
+    private fun pickBestCard(cards: List<ResultCard>, wants: List<String>, exclude: Set<String>): ResultCard? {
+        var best: ResultCard? = null
+        var bestScore = -1
+        for (c in cards) {
+            if (exclude.any { c.label.contains(it) }) continue
+            val v = SpecMatch.titleVerdict(c.label, wants)
+            if (!v.matched) {
+                LogBus.log("购物：跳过标题不符「" + c.label.take(22) + "」（" + v.reason + "）")
+                continue
+            }
+            val key = SpecMatch.parseSpecKey(wants.joinToString(" "))
+            var score = if (v.strictMatch) 10 else 0
+            // 只有主人明确要求头型（如十字）时，标题里明确命中头型才加分
+            if (key.head != null && v.missing.none { it.contains("头型") }) score += 6
+            if (Regex("(?i)M\\d+").containsMatchIn(c.label)) score += 3
+            if (c.label.contains("螺丝") || c.label.contains("螺栓")) score += 2
+            if (score > bestScore) { bestScore = score; best = c }
+        }
+        return best
+    }
+
+    /** 详情页标题与主人的要求核对：只对“明确写着的冲突”报错，多规格列举（M1M2M3…M8）不误判。 */
+    private fun detailMismatch(title: String, wants: List<String>): String {
+        val key = SpecMatch.parseSpecKey(wants.joinToString(" "))
+        // 头型：要十字时标题写内六角/梅花/一字 → 明确不符
+        if (key.head?.contains("十字") == true) {
+            val bad = Regex("内六角|内六方|梅花|一字|米字|六角孔|星形|三角").find(title)?.value
+            if (bad != null) return "要求十字但商品是" + bad
+        }
+        // 直径：要求 M3，标题只写了一个别的直径 → 明确不符（M1M2M3…M8 这种多规格列举里含 M3 就不算）
+        val wantDia = key.diameter
+        if (wantDia != null) {
+            val dias = Regex("(?i)m\\s*\\d+(?:\\.\\d+)?").findAll(title).map { "M" + it.value.trim().trimStart('M', 'm') }.toSet()
+            if (dias.isNotEmpty() && wantDia !in dias && dias.size == 1) return "要求" + wantDia + "但商品是" + dias.first()
+        }
+        // 长度：要求 20mm，标题明确写了 M3*18 这种
+        key.length?.let { wantLen ->
+            val got = Regex("(?i)m\\d+(?:\\.\\d+)?\\s*[*x]\\s*(\\d+(?:\\.\\d+)?)").find(title)?.groupValues?.get(1)
+            if (got != null && got != wantLen) return "要求长度" + wantLen + "mm但商品是" + got + "mm"
+        }
+        return ""
+    }
+
+    /** 从详情页 dump 里取商品标题（最长的那条像标题的文字）。 */
+    private fun detailTitle(dump: String): String {
+        return dump.split("\n").map { raw ->
+            raw.trim()
+                .replace(Regex("\\s*\\(\\d+\\.\\d+,\\d+\\.\\d+\\)"), "")
+                .replace(Regex("\\s*#[^\\s]+"), "")
+                .replace("[可点]", "").replace("[可输入]", "").trim()
+        }.filter {
+            it.length in 8..90 && (it.contains("螺丝") || it.contains("螺栓") || it.contains("手机壳") ||
+                it.contains("钢化膜") || it.contains("十字") || it.contains("内六角") || it.contains("螺母") ||
+                it.contains("套装") || it.contains("配件"))
+        }.maxByOrNull { it.length } ?: ""
+    }
+
     /**
      * 购物专用：看截图决定下一步——点哪个商品 / 下滑看更多 / 加购物车。
      * 商品页有文字，普通的控件树流程会走文本、看不到图，所以这里强制用截图。
@@ -98,20 +177,23 @@ object Shopping {
     ): String {
         val h = HandsService.instance ?: return "无障碍没开"
         if (key.isBlank()) return "没有视觉密钥，看不了商品图"
+        val wants = (select + specs.split(Regex("[\\s,，、;；/]+")) + listOf(goal))
+            .map { it.trim() }.filter { it.isNotBlank() && it != "null" }
         val prompt = "这是淘宝商品页截图。主人的要求：" + goal +
             "（规格：" + specs.ifBlank { "不限" } + "）。" +
-            "只输出 JSON：{\"action\":\"tap_item|scroll|add_cart|done|cancel\",\"x\":0.52,\"y\":0.61,\"why\":\"一句话\"}。" +
             "只输出 JSON：{\"action\":\"tap_item|scroll|add_cart|done|cancel\",\"name\":\"要点的商品标题关键字（照抄图上文字，10~20字）\",\"x\":0.52,\"y\":0.61,\"why\":\"一句话\"}。" +
             "name 必须给（我们优先按文字点，比坐标准）；实在没有可抄的文字再省略。" +
             "x/y 用 0~1 的比例（屏幕宽/高的百分比，0.5 表示正中），必须是你要点的商品图片位置。" +
             "tap_item 给商品的图片或标题坐标(0~1)；本屏都不合适就 scroll 往下看；" +
-            "已经在详情页且规格合适就 add_cart（只加购物车，绝不付款）；cancel 表示放弃。"
+            "已经在详情页且规格合适就 add_cart（只加购物车，绝不付款）；cancel 表示放弃。" +
+            "头型必须对：要十字的，绝不能选标题/图片写着「内六角」「梅花」「一字」的商品；优先选标题写有「十字」和 M3、20mm 的。"
         var scrolls = 0
         var inDetail = false
         var cancelCount = 0
         var sameAction = ""
         var sameCount = 0
         var addAttempts = 0
+        val excluded = HashSet<String>()
         repeat(maxRounds) { round ->
             // 卡在拍照/扫码页：不要死等，退出来
             val pageNow = runCatching { h.dumpText() }.getOrNull().orEmpty()
@@ -125,15 +207,46 @@ object Shopping {
                 kotlinx.coroutines.delay(1_200)
                 return "拍照搜同款卡住了，已经退出来；要么你手动拍一张，要么我改成按名字搜"
             }
+            // 搜索结果页：先按标题用 SpecMatch 直接挑（比让视觉看图片靠谱；标题明确不符就不点）
+            if (!inDetail && pageNow.contains("元") && !pageNow.contains("加入购物车")) {
+                val cards = parseResultCards(pageNow)
+                if (cards.isNotEmpty()) {
+                    val pick = pickBestCard(cards, wants, excluded)
+                    if (pick != null) {
+                        LogBus.log("购物：按标题选中「" + pick.label.take(40) + "」@" + pick.x + "," + pick.y)
+                        h.tapByFraction(pick.x, pick.y)
+                        val ready = waitDetail(h, 8_000)
+                        val dAfter = runCatching { h.dumpText() }.getOrNull().orEmpty()
+                        val title = detailTitle(dAfter)
+                        val bad = if (title.isNotBlank()) detailMismatch(title, wants) else ""
+                        LogBus.log("购物：详情页就绪=" + ready + " 标题=" + title.take(40) + " 不符=" + bad)
+                        if (ready && bad.isBlank()) {
+                            addAttempts++
+                            LogBus.log("购物：进对详情页，直接执行加购")
+                            val outcome = addToCartVerified(h, key, goal, select.ifEmpty { listOf(specs) })
+                            if (outcome != null) return outcome
+                            LogBus.log("购物：加购未确认成功，退出详情重新选")
+                        } else {
+                            LogBus.log("购物：这家不对/没进详情（" + bad.ifBlank { "详情未就绪" } + "），退回去换一家")
+                        }
+                        excluded.add(pick.label.take(16))
+                        runCatching { h.back() }
+                        kotlinx.coroutines.delay(1_200)
+                        return@repeat
+                    }
+                }
+            }
             onLook()
             val jpeg = h.screenshotJpeg(1080, 70) ?: return "截不到图"
             val forcePick = scrolls >= 2
+            val cardsNow = if (inDetail) emptyList() else parseResultCards(pageNow)
+            val candHint = if (cardsNow.isNotEmpty()) "\n（当前屏候选：" + cardsNow.take(4).joinToString("；") { it.label.take(28) } + "。优先选标题含「十字」和 M3、20mm 的，内六角/梅花/一字的不选。）" else ""
             val ask = if (inDetail) {
                 prompt + "\n（你现在在商品详情页：先核对规格/颜色/型号是否与主人要求一致，再看价格；" +
                     "一致就 add_cart，不一致就 cancel 并说明差在哪。）"
             } else if (forcePick) {
-                prompt + "\n（重要：已经往下看过两屏了，不许再 scroll，必须从当前屏挑一个最合适的 tap_item。）"
-            } else prompt
+                prompt + candHint + "\n（重要：已经往下看过两屏了，不许再 scroll，必须从当前屏挑一个最合适的 tap_item。）"
+            } else prompt + candHint
             val raw = Vision.ask(key, jpeg, ask) ?: return "视觉没有回应"
             val json = raw.substringAfter('{', "").let { if (it.isEmpty()) "" else "{" + it.substringBeforeLast('}') + "}" }
             val obj = runCatching { org.json.JSONObject(json) }.getOrNull() ?: run {
@@ -205,12 +318,22 @@ object Shopping {
                         LogBus.log("购物视觉：点商品坐标 " + px + "," + py + "（cell=" + cellStr + "）")
                         h.tapByFraction(px.coerceIn(0.05f, 0.95f), py.coerceIn(0.05f, 0.95f))
                     }
-                    kotlinx.coroutines.delay(3_000)
+                    inDetail = waitDetail(h, 6_000)
                     val afterTapNow = runCatching { h.dumpText() }.getOrNull().orEmpty()
-                    inDetail = afterTapNow.contains("加入购物车") || afterTapNow.contains("立即购买") ||
-                        afterTapNow.contains("立即抢购") || afterTapNow.contains("宝贝详情")
+                    if (!inDetail && afterTapNow.contains("加入购物车") && afterTapNow.contains("宝贝详情")) inDetail = true
                     LogBus.log("购物视觉：点完是否进了详情页=" + inDetail)
                     if (inDetail) {
+                        val title = detailTitle(afterTapNow)
+                        val bad = if (title.isNotBlank()) detailMismatch(title, wants) else ""
+                        LogBus.log("购物：详情标题=" + title.take(40) + " 不符=" + bad)
+                        if (bad.isNotBlank()) {
+                            LogBus.log("购物：这家不符（" + bad + "），退回去换一家")
+                            excluded.add(keyword.take(12))
+                            runCatching { h.back() }
+                            kotlinx.coroutines.delay(1_200)
+                            inDetail = false
+                            return@repeat
+                        }
                         // 进了详情页就别再等视觉下指令了：直接按流程选规格 + 加购 + 核实
                         LogBus.log("购物：已进详情页，直接执行加购")
                         addAttempts++
@@ -266,6 +389,7 @@ object Shopping {
     // 淘宝的成功提示有时是 toast（一两秒就消失），轮询抓它，别用页面文字猜
     private val CART_SUCCESS = listOf(
         "已加入购物车", "已添加到购物车", "成功加入购物车", "添加成功", "加入成功", "已在购物车",
+        "加购成功", "加入购物车成功", "已加购", "已加入",
     )
 
     private val SPEC_NOISE = setOf("包邮", "旗舰店", "好评", "7天无理由", "大厂", "正品", "官方")
@@ -274,7 +398,9 @@ object Shopping {
     private fun skuSheetOpen(h: HandsService): Boolean {
         val d = runCatching { h.dumpText() }.getOrNull().orEmpty()
         if (d.isBlank()) return false
-        // 淘宝新的选规格弹窗是独立窗口 #fm_sku_content，里面的文字完全不进无障碍树
+        // 淘宝的选规格弹窗是独立窗口 #fm_sku_content：窗口里只有无文字节点，没有「确定/加入购物车」文字，
+        // 所以看到这个窗口 id 就直接判定“弹窗开着”（不能再去要求 actionable）
+        if (d.contains("fm_sku_content")) return true
         val titled = d.contains("fm_sku_content") ||
             d.contains("请选择") || d.contains("选择规格") || d.contains("选择 规格") ||
             d.contains("颜色分类") || d.contains("商品规格") || d.contains("尺码") || d.contains("规格分类") ||
@@ -303,7 +429,31 @@ object Shopping {
         return if (v.isEmpty()) "没下单也没付款" else "你说的规格：" + v.joinToString("/") + "；没下单也没付款"
     }
 
+    /** 等详情页就绪：出现「加入购物车」按钮（之前固定只等 3 秒，详情还没加载完就点会点空）。 */
+    private suspend fun waitDetail(h: HandsService, timeoutMs: Long = 8_000): Boolean {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            val d = runCatching { h.dumpText() }.getOrNull().orEmpty()
+            if (d.contains("加入购物车") && (d.contains("领券购买") || d.contains("立即购买") || d.contains("宝贝详情"))) return true
+            kotlinx.coroutines.delay(400)
+        }
+        return false
+    }
+
+    /** 点详情页底部「加入购物车」：按无障碍节点中心点（实测文字节点 (561,2251) / 按钮中心 (562,2225) 都有效）。 */
     private suspend fun tapAddToCart(h: HandsService, key: String): Boolean {
+        val r = h.boundsOfText("加入购物车")
+        if (r != null && r.top > 1800) {
+            h.tapAt(r.exactCenterX(), r.exactCenterY())
+            LogBus.log("购物：点「加入购物车」节点中心 " + r.exactCenterX() + "," + r.exactCenterY())
+            return true
+        }
+        val rd = h.boundsOfDescContains("加入购物车")
+        if (rd != null && rd.top > 1800) {
+            h.tapAt(rd.exactCenterX(), rd.exactCenterY())
+            LogBus.log("购物：点「加入购物车」按钮中心 " + rd.exactCenterX() + "," + rd.exactCenterY())
+            return true
+        }
         if (h.tapExactText("加入购物车")) {
             LogBus.log("购物：点了加入购物车（文字精确命中）")
             return true
@@ -312,20 +462,20 @@ object Shopping {
             LogBus.log("购物：点了加入购物车（文字包含）")
             return true
         }
-        // 文字点不到：截图让视觉指出按钮位置
+        // 兜底：截图让视觉指出按钮位置（不写默认坐标，避免模型照抄示例）
         val jpeg = h.screenshotJpeg(1080, 70)
         if (jpeg != null && key.isNotBlank()) {
             val ans = Vision.ask(
                 key, jpeg,
-                "这是淘宝商品详情页。底部通常有一个橙色的「加入购物车」按钮。" +
-                    "只输出 JSON：{\"x\":0.5,\"y\":0.94}，x/y 是按钮中心的屏幕比例（0~1）；没有这个按钮就输出 {\"x\":-1}",
+                "这是淘宝商品详情页。请找到底部橙色的「加入购物车」按钮（不要选右边的「领券购买」）。" +
+                    "只输出 JSON：{\"x\":按钮中心横向比例0~1,\"y\":按钮中心纵向比例0~1}；没有这个按钮就输出 {\"x\":-1}",
             ).orEmpty()
             val obj = runCatching {
                 org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
             }.getOrNull()
             val vx = obj?.optDouble("x", -1.0) ?: -1.0
-            val vy = obj?.optDouble("y", 0.94) ?: 0.94
-            if (vx >= 0) {
+            val vy = obj?.optDouble("y", -1.0) ?: -1.0
+            if (vx >= 0 && vy >= 0) {
                 LogBus.log("购物：视觉定位加入购物车 " + vx + "," + vy)
                 h.tapByFraction(vx.toFloat().coerceIn(0.05f, 0.95f), vy.toFloat().coerceIn(0.05f, 0.98f))
                 return true
@@ -353,29 +503,24 @@ object Shopping {
         }
         // 0) 浮层已经开着（有的商品点规格就会弹）：先选完再确认
         if (skuSheetOpen(h)) return resolveSkuSheet(h, key, goal, wants)
-        // 详情页上如果已经有规格行，先按文字点一遍（有些商品不用弹层）
-        for (w in specCandidates(wants)) {
-            if (h.tapExactText(w)) {
-                LogBus.log("购物：详情页选了规格「" + w + "」")
-                kotlinx.coroutines.delay(500)
-            }
-        }
+        // 等详情页真正就绪（出现「加入购物车」按钮）再点，否则点击可能落空
+        if (!waitDetail(h, 8_000)) LogBus.log("购物：等详情页「加入购物车」出现超时，仍尝试点击")
         if (skuSheetOpen(h)) return resolveSkuSheet(h, key, goal, wants)
         if (!tapAddToCart(h, key)) {
             return "没找到「加入购物车」按钮，先停在这，你看一下是不是没进商品详情页"
         }
-        // 等结果：成功提示(一闪而过) 或 规格浮层。
-        // 实测淘宝的规格弹窗窗口要 8~10 秒左右才真正出现在无障碍树里，等太短会误判成"没反应"。
+        // 等结果：成功提示(一闪而过) 或 规格浮层。实测弹窗约 1~2 秒出来；偶尔慢，给两轮共约 16 秒。
         var sheetUp = false
         var success = false
         for (tryTap in 0 until 2) {
             if (tryTap > 0) {
-                LogBus.log("购物：等了 15 秒还没弹出规格窗或成功提示，再点一次加入购物车")
-                kotlinx.coroutines.delay(600)
+                if (skuSheetOpen(h)) { sheetUp = true; break }
+                LogBus.log("购物：等了约 8 秒还没弹出规格窗或成功提示，再点一次加入购物车")
+                kotlinx.coroutines.delay(300)
                 tapAddToCart(h, key)
             }
-            for (i in 0 until 16) {
-                kotlinx.coroutines.delay(700)
+            for (i in 0 until 20) {
+                kotlinx.coroutines.delay(400)
                 if (skuSheetOpen(h)) { sheetUp = true; break }
                 if (h.waitForAnyText(CART_SUCCESS, 10)) { success = true; break }
             }
@@ -388,15 +533,71 @@ object Shopping {
         return verifyInCart(h, key, goal, wants)
     }
 
-    /** 从 wants 拼出规格目标词：M3 + 20mm → "M3*20"；否则用最长的像样词。 */
+    /** 从 wants 拼出规格目标词：M3 + 20mm → "M3*20"（用 SpecMatch 统一解析，兼容 20毫米/M3×20 等写法）。 */
     private fun skuTargetText(wants: List<String>): String {
+        SpecMatch.skuTargets(wants).firstOrNull()?.let { if (it.isNotBlank()) return it }
         val all = wants.joinToString(" ")
         val dia = Regex("(?i)(M\\d+(?:\\.\\d+)?)").find(all)?.groupValues?.get(1)?.uppercase()
         val len = Regex("(\\d+(?:\\.\\d+)?)\\s*(?:mm|毫米)", RegexOption.IGNORE_CASE).find(all)?.groupValues?.get(1)
-            ?: dia?.let { d -> Regex("(?i)" + Regex.escape(d) + "\\s*[*x×]\\s*(\\d+(?:\\.\\d+)?)").find(all)?.groupValues?.get(1) }
         if (dia != null && len != null) return dia + "*" + len
+        // 没有 M 直径/长度这类数字规格时（手机壳/衣物常见）：颜色优先做目标
+        Regex("黑色|白色|红色|蓝色|绿色|灰色|粉色|黄色|紫色|银色|金色|透明|米色|棕色").find(all)?.let { return it.value }
         val cand = wants.map { it.trim() }.filter { it.length in 2..20 && it != "null" && it !in SPEC_NOISE }
         return cand.maxByOrNull { it.length } ?: ""
+    }
+
+    private fun normSku(s: String): String = s.replace(" ", "").replace("×", "*").replace("x", "*").replace("X", "*")
+        .replace("（", "(").replace("）", ")").uppercase()
+
+    private fun sameSku(a: String, b: String): Boolean {
+        val na = normSku(a); val nb = normSku(b)
+        if (na.isBlank() || nb.isBlank()) return false
+        return na == nb || na.contains(nb) || nb.contains(na)
+    }
+
+    /** 像不像一个规格词（M3*20 / M3x20 / M3×20 / M3）。 */
+    private fun isSpecLike(s: String): Boolean =
+        Regex("(?i)M\\d+(?:\\.\\d+)?\\s*[*x×]\\s*\\d+(?:\\.\\d+)?").containsMatchIn(s) ||
+            Regex("(?i)^M\\d+(?:\\.\\d+)?$").matches(s.trim())
+
+    /** 看规格弹窗顶部当前已选的规格是什么（视觉读图，如 M3*20）。读不准会重试一次；返回空串=未知。 */
+    private suspend fun askCurrentSku(key: String, h: HandsService): String {
+        for (tryIdx in 0 until 2) {
+            val jpeg = h.screenshotJpeg(1080, 75) ?: return ""
+            val prompt = if (tryIdx == 0)
+                "这是淘宝的规格选择弹窗截图。请看弹窗最上方已经选中的规格：左侧商品图上有印着的大字规格（例如 M3*20），价格旁边有数量（如 50套）。" +
+                    "只输出图上印的规格字样，不要输出商品标题、不要解释。只输出 JSON：{\"current\":\"M3*20\"}；看不出就 {\"current\":\"\"}。"
+            else
+                "只看截图最上方那个大号规格字样（例如 M3*20、1.6M3 这种），照抄出来，别抄标题。只输出 JSON：{\"current\":\"\"}。"
+            val ans = Vision.ask(key, jpeg, prompt).orEmpty()
+            val obj = runCatching {
+                org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
+            }.getOrNull()
+            val cur = obj?.optString("current", "").orEmpty().trim()
+            if (isSpecLike(cur)) return cur
+            LogBus.log("购物：读当前规格第 " + (tryIdx + 1) + " 次没读准：" + cur.take(30))
+        }
+        return ""
+    }
+
+    /** 在当前屏的规格选项列表里找目标（只找列表选项，不点顶部当前已选大图）。 */
+    private suspend fun locateSkuOption(key: String, h: HandsService, target: String): Pair<Float, Float>? {
+        val jpeg = h.screenshotJpeg(1080, 75) ?: return null
+        val ans = Vision.ask(
+            key, jpeg,
+            "这是淘宝的规格选择弹窗截图。弹窗下半部分是规格选项列表，每个选项是「左边小图 + 文字如 M1.6*4 (50个)」的格子；" +
+                "顶部大图和价格是当前已选规格，不算选项。" +
+                "请判断选项列表中是否有「" + target + "」这一项（写法可能是 M3*20、M3x20、M3×20、M3*20(200个)）。" +
+                "有就输出 JSON：{\"found\":true,\"x\":0.35,\"y\":0.6}（该项中心点屏幕比例坐标，0~1）；没有就只输出 {\"found\":false}。",
+        ).orEmpty()
+        LogBus.log("视觉找规格「" + target + "」：" + ans.replace("\n", " ").take(100))
+        val obj = runCatching {
+            org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
+        }.getOrNull() ?: return null
+        if (!obj.optBoolean("found", false)) return null
+        val x = obj.optDouble("x", -1.0); val y = obj.optDouble("y", -1.0)
+        if (x < 0 || y < 0 || x > 1 || y > 1) return null
+        return x.toFloat() to y.toFloat()
     }
 
     /**
@@ -411,39 +612,60 @@ object Shopping {
     ): String? {
         LogBus.log("购物：处理选规格浮层（#fm_sku_content）")
         val target = skuTargetText(wants)
-        var picked = false
+        // 1) 先核对「弹窗顶部当前已选规格」是不是就是目标：搜索词带规格时淘宝常已默认选中目标规格
+        //    （如搜 M3螺丝 20mm 十字 → 弹窗顶部就是 M3*20），这时不用滚动找、更不会点错
+        var selected = false
         if (target.isNotBlank() && key.isNotBlank()) {
-            val hint = "淘宝选规格弹窗的规格列表（选项像 M3*20(200个)、M3*20 这种写法）"
+            val cur = askCurrentSku(key, h)
+            LogBus.log("购物：规格弹窗当前已选=" + cur + " 目标=" + target)
+            if (sameSku(cur, target)) selected = true
+        }
+        // 2) 当前不是目标（或读不出来）：视觉滚动找选项→点→再读顶部已选复核，确认是目标才去加购
+        //    （只点列表选项；点错规格时只改选中项、不提交，复核不通过就继续找，绝不带错规格加购）
+        if (!selected && target.isNotBlank() && key.isNotBlank()) {
             for (round in 0..9) {
-                val p = Vision.locateText(key, h, target, hint)
+                val p = locateSkuOption(key, h, target)
                 if (p != null) {
                     h.tapByFraction(p.first, p.second)
-                    LogBus.log("购物：视觉选中规格「" + target + "」 " + p.first + "," + p.second)
-                    picked = true
-                    kotlinx.coroutines.delay(1_000)
-                    break
+                    LogBus.log("购物：点了候选规格坐标 " + p.first + "," + p.second + "，复核当前已选…")
+                    kotlinx.coroutines.delay(900)
+                    val cur2 = askCurrentSku(key, h)
+                    LogBus.log("购物：点完复核当前已选=" + cur2)
+                    if (sameSku(cur2, target)) { selected = true; break }
+                    if (isSpecLike(cur2)) LogBus.log("购物：点到的是「" + cur2 + "」不是目标，继续找")
+                    else LogBus.log("购物：复核没读准，继续找（不会带未确认的规格加购）")
                 }
-                LogBus.log("购物：当前屏没看到规格「" + target + "」，往下滚（第 " + (round + 1) + " 次）")
-                h.swipe(0.5f, 0.68f, 0.5f, 0.32f)
-                kotlinx.coroutines.delay(1_200)
+                LogBus.log("购物：当前屏没看到规格选项「" + target + "」，往下滚（第 " + (round + 1) + " 次）")
+                h.swipe(0.5f, 0.66f, 0.5f, 0.30f)
+                kotlinx.coroutines.delay(1_100)
             }
-            if (!picked) LogBus.log("购物：滚了 10 屏视觉也没看到规格「" + target + "」")
+            if (!selected) {
+                LogBus.log("购物：滚了 9 屏视觉也没看到规格「" + target + "」")
+                val still = wants.joinToString("/").ifBlank { "还没给" }
+                // 没选到目标就点加购会买错规格：退出来问主人，不瞎买
+                runCatching { h.back() }
+                kotlinx.coroutines.delay(800)
+                return "规格弹窗里没找到「" + target + "」这个规格，我没乱加。你说的规格：" + still + "，要不要换一家或换个说法？"
+            }
         }
-        // 浮层底部的「加入购物车」按钮无障碍读不到，按实测位置点（橙色整条按钮在屏幕底部，中心约 y=0.93）
-        h.tapByFraction(0.5f, 0.93f)
-        LogBus.log("购物：点浮层底部加入购物车（0.5,0.93）")
-        kotlinx.coroutines.delay(2_000)
-        if (h.waitForAnyText(CART_SUCCESS, 2_000)) {
-            return "已经加进购物车了（" + specNote(wants) + "）"
+        // 3) 点弹窗底部「加入购物车」（实测整条橙色按钮中心约 (0.5, 0.925)）
+        var added = false
+        for (tryAdd in 0 until 2) {
+            h.tapByFraction(0.5f, 0.925f)
+            LogBus.log("购物：点规格窗底部「加入购物车」（第 " + (tryAdd + 1) + " 次）")
+            for (i in 0 until 12) {
+                kotlinx.coroutines.delay(400)
+                if (h.waitForAnyText(CART_SUCCESS, 10)) { added = true; LogBus.log("购物：看到加购成功提示"); break }
+                if (!skuSheetOpen(h)) { added = true; LogBus.log("购物：规格弹窗已关闭（加购已提交）"); break }
+            }
+            if (added) break
         }
-        val d = runCatching { h.dumpText() }.getOrNull().orEmpty()
-        if (!d.contains("fm_sku_content")) {
-            LogBus.log("购物：规格浮层已关闭，去购物车核对是否真的加进去了")
-            return verifyInCart(h, key, goal, wants)
+        if (!added) {
+            val still = wants.joinToString("/").ifBlank { "还没给" }
+            return "规格弹窗还开着，加购没确认成功。先停在这，你看一眼（规格：" + still + "）"
         }
-        val still = wants.joinToString("/").ifBlank { "还没给" }
-        return "规格弹窗还开着（" + (if (picked) "已经点了「" + target + "」" else "没找到「" + target + "」") +
-            "），加购没确认成功。先停在这，你说的规格是：" + still + "，你看一眼"
+        LogBus.log("购物：加购已提交，去购物车核对是否真的加进去了")
+        return verifyInCart(h, key, goal, wants)
     }
 
     /** 在选规格浮层里逐个点主人要的规格；文字点不到就用带网格的截图让视觉找。 */
@@ -525,67 +747,97 @@ object Shopping {
      * 打开购物车，用「文本关键词 + 视觉看列表」核对商品是否真的在里面。
      * 返回最终答复（成功/失败都如实说），页面停在购物车方便主人自己确认。
      */
+    /** 打开购物车入口：详情页右上角购物车图标（contentDescription 含「购物车」）→ 首页底部「购物车」标签 → 视觉兜底。 */
+    private suspend fun tapCartEntry(h: HandsService, key: String): Boolean {
+        // ① 详情页右上角：desc 形如「购物车，按钮」，范围在屏幕上部；底部「加入购物车」按钮排除
+        val rd = h.boundsOfDescContains("购物车")
+        if (rd != null && rd.top < 600 && rd.width() > 0) {
+            h.tapAt(rd.exactCenterX(), rd.exactCenterY())
+            LogBus.log("购物：点右上角购物车图标 " + rd.exactCenterX() + "," + rd.exactCenterY())
+            return true
+        }
+        // ② 首页/购物车页底部「购物车」标签（在屏幕底部）
+        val rt = h.boundsOfText("购物车")
+        if (rt != null && rt.top > 2000) {
+            h.tapAt(rt.exactCenterX(), rt.exactCenterY())
+            LogBus.log("购物：点底部「购物车」标签 " + rt.exactCenterX() + "," + rt.exactCenterY())
+            return true
+        }
+        // ③ 详情页按实测位置：右上角图标中心 (928,156) ≈ (0.86, 0.065)
+        val d = runCatching { h.dumpText() }.getOrNull().orEmpty()
+        if (d.contains("加入购物车")) {
+            h.tapByFraction(0.86f, 0.065f)
+            LogBus.log("购物：按坐标点右上角购物车图标（0.86,0.065）")
+            return true
+        }
+        if (h.tapByDescContains("购物车", excludeText = "加入购物车")) return true
+        if (h.tapExactText("购物车")) return true
+        // ④ 视觉兜底
+        val p = Vision.locateText(key, h, "购物车", "淘宝页面顶部右侧的购物车图标（不是加入购物车按钮）")
+        if (p != null) {
+            h.tapByFraction(p.first, p.second)
+            LogBus.log("购物：视觉定位购物车入口 " + p.first + "," + p.second)
+            return true
+        }
+        return false
+    }
+
     private suspend fun verifyInCart(
         h: HandsService,
         key: String,
         goal: String,
         wants: List<String>,
     ): String? {
-        LogBus.log("购物：没抓到成功提示，打开购物车核对")
-        var opened = h.tapExactText("购物车") ||
-            h.tapByDescContains("购物车", excludeText = "加入购物车")
+        LogBus.log("购物：去购物车核对是否真的加进去了")
+        val opened = tapCartEntry(h, key)
         if (!opened) {
-            val p = Vision.locateText(key, h, "购物车", "淘宝商品详情页底部导航栏，购物车图标")
-            if (p != null) {
-                h.tapByFraction(p.first, p.second)
-                opened = true
-                LogBus.log("购物：视觉定位购物车入口 " + p.first + "," + p.second)
-            }
+            return "我点了加入购物车，但没抓到成功提示，也没找到购物车入口。先停在这，你确认一下"
         }
-        if (!opened) {
-            return "我点了加入购物车，但没看到成功提示，也没找到购物车入口（可能卡在规格弹窗）。先停在这，你确认一下"
-        }
-        kotlinx.coroutines.delay(2_500)
+        kotlinx.coroutines.delay(2_800)
         val cart = runCatching { h.dumpText() }.getOrNull().orEmpty()
-        if (cart.isBlank()) return "购物车打不开，我没法确认到底加没加进去。先停在这，你看一眼"
-        val looksCart = cart.contains("全选") || cart.contains("合计") || cart.contains("结算") ||
-            (cart.contains("购物车") && cart.contains("件"))
-        val tokens = specCandidates(listOf(goal) + wants)
-            .filter { it.length >= 2 && it !in SPEC_NOISE }
-        val textHit = tokens.any { cart.contains(it) }
-
+        // 淘宝购物车是 weex 自绘页（#icart_weex_root_view），商品文字不进无障碍树；认页面结构而不是商品文字
+        val looksCart = cart.contains("icart_weex_root_view") || cart.contains("购物车 (") ||
+            cart.contains("购物车(") || cart.contains("全选") || cart.contains("合计") || cart.contains("结算") ||
+            (cart.contains("购物车") && cart.contains("开店") )
+        LogBus.log("购物：购物车页面=" + looksCart)
+        if (!looksCart) {
+            // 没进购物车（可能点歪了）：别再乱点，如实说
+            return "我点了加入购物车，但没确认成功（购物车页面没打开）。先停在这，你看一眼"
+        }
+        // 购物车页文字读不到：截图让视觉按商品/规格/店铺核对
         var visionHit: Boolean? = null
         var evidence = ""
+        var visionTried = false
         if (key.isNotBlank()) {
             val jpeg = h.screenshotJpeg(1080, 70)
             if (jpeg != null) {
+                visionTried = true
+                val spec = wants.joinToString(" ").trim()
+                val wantLine = if (spec.isNotBlank()) "目标规格：" + spec + "。" else ""
                 val ans = Vision.ask(
                     key, jpeg,
-                    "这是淘宝购物车页面截图。目标商品：" + goal + "。\n" +
-                        "请看购物车里是否真的有这件商品（看商品标题/主图/数量）。\n" +
-                        "只输出 JSON：{\"in_cart\":true 或 false,\"evidence\":\"看到的商品标题或说明\"}",
+                    "这是淘宝购物车页面截图。目标商品：" + goal + "。" + wantLine + "\n" +
+                        "请看购物车列表里是否真的有这件商品（看商品图片/标题/规格行/店铺），规格是否对得上。\n" +
+                        "只输出 JSON：{\"in_cart\":true 或 false,\"evidence\":\"看到的商品标题和规格（照抄）\"}",
                 ).orEmpty()
                 val obj = runCatching {
                     org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
                 }.getOrNull()
                 if (obj != null) {
                     visionHit = obj.optBoolean("in_cart", false)
-                    evidence = obj.optString("evidence").take(60)
+                    evidence = obj.optString("evidence").take(80)
                 }
                 LogBus.log("购物：购物车视觉核对 -> " + visionHit + " " + evidence)
             }
         }
-        val inCart = visionHit ?: textHit
-        LogBus.log("购物：购物车页面=" + looksCart + " 文本命中=" + textHit + " 视觉=" + visionHit)
-        if (looksCart && inCart) {
-            return "已经加进购物车了，我在购物车里核对到了（" + specNote(wants) + "）"
+        if (visionHit == true) {
+            return "已经加进购物车了，我在购物车里核对到了（" + evidence + "；" + specNote(wants) + "）"
         }
-        if (looksCart && !inCart) {
-            runCatching { h.back() }
-            kotlinx.coroutines.delay(800)
-            return "购物车里没找到这件商品，等于没加成功。我先停下，别重复点，你确认一下规格"
+        if (visionHit == false) {
+            return "购物车里没看到这件商品，等于没加成功。我先停下，别重复点，你确认一下规格"
         }
-        return "我点了加入购物车，但没确认成功（购物车页面没加载出来）。先停在这，你看一眼"
+        if (!visionTried) return "加购提交了，但购物车画面核对不了（没有视觉密钥）。先停在这，你看一眼"
+        return "购物车打开了，但视觉没给出明确结果。先停在这，你看一眼购物车确认一下"
     }
 
     /** 出错时截一张现场图，存到 files/shots/，方便定位问题。 */
