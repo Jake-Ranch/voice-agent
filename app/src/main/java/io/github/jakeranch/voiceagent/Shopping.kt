@@ -575,10 +575,12 @@ object Shopping {
         for (tryIdx in 0 until 2) {
             val jpeg = h.screenshotJpeg(1080, 75) ?: return ""
             val prompt = if (tryIdx == 0)
-                "这是淘宝的规格选择弹窗截图。请看弹窗最上方已经选中的规格：左侧商品图上有印着的大字规格（例如 M3*20），价格旁边有数量（如 50套）。" +
-                    "只输出图上印的规格字样，不要输出商品标题、不要解释。只输出 JSON：{\"current\":\"M3*20\"}；看不出就 {\"current\":\"\"}。"
+                "这是淘宝的规格选择弹窗截图。请只看弹窗最上方展示的「当前已选规格」：左边大商品图上印着规格大字，右边有价格和数量。" +
+                    "照抄图上实际印的字（格式形如 M2*10 或某个颜色名）。" +
+                    "如果顶部只显示「¥1.74起」这种最低价、没有显示具体已选规格，或显示「请选择 颜色分类」，就填 current 空字符串——不要从下面列表里猜。" +
+                    "只输出 JSON：{\"current\":\"\"}，不要商品标题、不要解释。"
             else
-                "只看截图最上方那个大号规格字样（例如 M3*20、1.6M3 这种），照抄出来，别抄标题。只输出 JSON：{\"current\":\"\"}。"
+                "只看截图最上方那个大号规格字样，照抄出来，别抄标题、别从下面列表里猜；顶部没显示具体规格就填空。只输出 JSON：{\"current\":\"\"}。"
             val ans = Vision.ask(key, jpeg, prompt).orEmpty()
             val obj = runCatching {
                 org.json.JSONObject(ans.substringAfter('{').let { "{" + it.substringBeforeLast('}') + "}" })
