@@ -1,4 +1,4 @@
-import java.util.Properties
+﻿import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -30,7 +30,6 @@ android {
             (project.findProperty("exportService") as String?) ?: "false"
         // 测试期内置密钥：写在 local.properties 里，构建时注入 BuildConfig
         buildConfigField("String", "DEEPSEEK_KEY", "\"${localSecret("deepseek.key")}\"")
-        buildConfigField("String", "ZHIPU_KEY", "\"${localSecret("zhipu.key")}\"")
     }
 
     buildFeatures { buildConfig = true }

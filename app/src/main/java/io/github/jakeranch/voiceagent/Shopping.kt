@@ -1009,8 +1009,7 @@ object Shopping {
             // 按 id 点不到：截图让视觉找顶部搜索框，别用猜的坐标
             val shot = h.screenshotJpeg(1080, 70)
             if (shot != null) {
-                val key2 = ctx.getSharedPreferences(MainActivity.PREFS, 0)
-                    .getString("zhipu_key", "").orEmpty()
+                val key2 = Vision.keyFor(ctx)
                 val p = if (key2.isNotBlank()) {
                     Vision.locate(key2, h, "点击淘宝顶部写着「搜索宝贝」或商品词的长条搜索框", "")
                 } else null
@@ -1059,8 +1058,7 @@ object Shopping {
             // 截屏兜底：存一张现场图，再用视觉找搜索框重试一次
             LogBus.log("购物：打字失败，走截屏+视觉兜底")
             val shot = saveShot(ctx, h)
-            val key = ctx.getSharedPreferences(MainActivity.PREFS, 0)
-                .getString("zhipu_key", "").orEmpty()
+            val key = Vision.keyFor(ctx)
             if (key.isNotBlank()) {
                 val p = Vision.locate(key, h, "点击淘宝顶部的搜索输入框（写着商品词或「搜索」的那一条）", "")
                 if (p != null) {

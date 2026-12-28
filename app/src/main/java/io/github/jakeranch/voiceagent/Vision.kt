@@ -15,13 +15,36 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
 /**
- * 视觉兜底：屏幕截图 + 编号网格交给视觉大模型（智谱 GLM-4V），
- * 由它指出“该点哪个格子”，解决微信这类完全不暴露控件树的 App。
+ * 视觉模型：屏幕截图 + 问题 → 文字/坐标（OpenAI 兼容 Chat Completions）。
+ * 默认走 DeepSeek V4.1 Flash（deepseek-flash，原生多模态，与大脑同一把 key）；
+ * 设置里可用 vision_key / vision_model / vision_endpoint / vision_thinking 覆盖，留空走默认。
  */
 object Vision {
 
-    private const val URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
-    private const val MODEL = "glm-4v-flash"
+    const val DEFAULT_URL = "https://api.deepseek.com/chat/completions"
+    const val DEFAULT_MODEL = "deepseek-flash"
+
+    @Volatile private var endpoint: String = DEFAULT_URL
+    @Volatile private var model: String = DEFAULT_MODEL
+    @Volatile private var thinking: Boolean = false
+
+    /** 视觉模型 key：vision_key 留空 → 用大脑的 deepseek_key。 */
+    fun keyFor(ctx: android.content.Context): String {
+        val p = ctx.getSharedPreferences(MainActivity.PREFS, android.content.Context.MODE_PRIVATE)
+        return p.getString("vision_key", "").orEmpty().trim()
+            .ifBlank { p.getString("deepseek_key", "").orEmpty().trim() }
+    }
+
+    fun modelSummary(): String = model + (if (thinking) "/思考" else "")
+
+    /** 从本机设置刷新视觉模型配置（服务启动 / 保存设置时调用）。 */
+    fun applyPrefs(ctx: android.content.Context) {
+        val p = ctx.getSharedPreferences(MainActivity.PREFS, android.content.Context.MODE_PRIVATE)
+        model = p.getString("vision_model", "").orEmpty().trim().ifBlank { DEFAULT_MODEL }
+        endpoint = p.getString("vision_endpoint", "").orEmpty().trim().ifBlank { DEFAULT_URL }
+        thinking = p.getBoolean("vision_thinking", false)
+        LogBus.log("视觉模型：" + model + " @ " + endpoint + (if (thinking) "（思考模式）" else ""))
+    }
 
     const val COLS = 8
     const val ROWS = 14
@@ -146,34 +169,38 @@ object Vision {
         return parseCell(reply)
     }
 
-    /** 发送带网格的截图，返回模型原始回答。 */
+    /** 发送截图 + 提示词，返回模型原始回答（OpenAI 兼容，默认 DeepSeek V4.1 Flash）。 */
     fun ask(apiKey: String, jpeg: ByteArray, prompt: String): String? {
         if (apiKey.isBlank() || jpeg.isEmpty()) return null
         val b64 = android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP)
         val contentArr = JSONArray().apply {
+            put(JSONObject().put("type", "text").put("text", prompt))
             put(
                 JSONObject().put("type", "image_url")
                     .put("image_url", JSONObject().put("url", "data:image/jpeg;base64," + b64)),
             )
-            put(JSONObject().put("type", "text").put("text", prompt))
         }
         val body = JSONObject().apply {
-            put("model", MODEL)
+            put("model", model)
             put("messages", JSONArray().apply {
                 put(JSONObject().put("role", "user").put("content", contentArr))
             })
-            put("max_tokens", 300)
+            put("max_tokens", if (thinking) 1500 else 400)
             put("temperature", 0.1)
+            // DeepSeek V4.1 Flash 默认开启思考（慢）；视觉找格/找字要快，默认关掉，可在设置里开
+            if (endpoint.contains("deepseek.com")) {
+                put("thinking", JSONObject().put("type", if (thinking) "enabled" else "disabled"))
+            }
         }
         val req = Request.Builder()
-            .url(URL)
+            .url(endpoint)
             .addHeader("Authorization", "Bearer " + apiKey)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
         return try {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    LogBus.log("视觉模型 HTTP " + resp.code)
+                    LogBus.log("视觉模型 HTTP " + resp.code + " " + (resp.body?.string()?.take(200) ?: ""))
                     return null
                 }
                 val text = resp.body?.string() ?: return null

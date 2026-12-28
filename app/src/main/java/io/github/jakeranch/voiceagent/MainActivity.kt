@@ -188,6 +188,7 @@ class MainActivity : Activity() {
     private lateinit var brainModelInput: android.widget.EditText
     private lateinit var visionEndpointInput: android.widget.EditText
     private lateinit var visionModelInput: android.widget.EditText
+    private lateinit var visionThinkingBox: android.widget.CheckBox
     private lateinit var wakeInput: android.widget.EditText
     private lateinit var chatContainer: LinearLayout
     private lateinit var liveText: TextView
@@ -197,7 +198,6 @@ class MainActivity : Activity() {
     private lateinit var scrim: View
     private lateinit var silLabel: TextView
     private lateinit var keyInput: EditText
-    private lateinit var zhipuInput: EditText
     private lateinit var inputToggle: TextView
     private lateinit var textInput: EditText
     private lateinit var inputRow: LinearLayout
@@ -229,10 +229,12 @@ class MainActivity : Activity() {
         // 测试期：首次启动把内置密钥写进设置，免去手工填写
         getSharedPreferences(PREFS, Context.MODE_PRIVATE).let { p ->
             if (p.getString("deepseek_key", "").isNullOrBlank()) {
-                p.edit().putString("deepseek_key", BuildConfig.DEEPSEEK_KEY)
-                    .putString("zhipu_key", BuildConfig.ZHIPU_KEY).apply()
+                p.edit().putString("deepseek_key", BuildConfig.DEEPSEEK_KEY).apply()
             }
+            // 旧的智谱 zhipu_key 已弃用（视觉改用 DeepSeek V4.1 Flash），清掉遗留
+            if (p.contains("zhipu_key")) p.edit().remove("zhipu_key").apply()
         }
+        Vision.applyPrefs(applicationContext)
 
         val need = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
@@ -364,17 +366,6 @@ class MainActivity : Activity() {
             setTextColor(Color.BLACK)
         }
         settingsPanel.addView(keyInput)
-        settingsPanel.addView(TextView(this).apply {
-            text = "智谱 GLM 视觉 Key（截图兜底用，只存本机）"
-            textSize = 14f
-            setTextColor(Color.DKGRAY)
-            setPadding(0, pad, 0, 0)
-        })
-        zhipuInput = EditText(this).apply {
-            setText(getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("zhipu_key", ""))
-            setTextColor(Color.BLACK)
-        }
-        settingsPanel.addView(zhipuInput)
         settingsPanel.addView(Button(this).apply {
             text = "保存 key 并开启语音管家"
             setOnClickListener { saveAndStart() }
@@ -428,14 +419,14 @@ class MainActivity : Activity() {
         }
         settingsContent.addView(visionKeyInput)
         settingsContent.addView(TextView(this).apply {
-            text = "视觉模型名（默认 deepseek-v4-flash-vision-exp）"
+            text = "视觉模型名（默认 deepseek-flash = DeepSeek V4.1 Flash）"
             textSize = 14f
             setTextColor(Color.DKGRAY)
         })
         visionModelInput = EditText(this).apply {
             setText(
                 getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .getString("vision_model", "deepseek-v4-flash-vision-exp"),
+                    .getString("vision_model", Vision.DEFAULT_MODEL),
             )
             setTextColor(Color.BLACK)
         }
@@ -453,6 +444,12 @@ class MainActivity : Activity() {
             setTextColor(Color.BLACK)
         }
         settingsContent.addView(visionEndpointInput)
+        visionThinkingBox = android.widget.CheckBox(this).apply {
+            text = "视觉模型思考模式（更准但更慢；默认关）"
+            isChecked = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean("vision_thinking", false)
+        }
+        settingsContent.addView(visionThinkingBox)
 
         // ── 大脑模型（默认 DeepSeek，可换任何 OpenAI 兼容服务）──
         settingsContent.addView(TextView(this).apply {
@@ -803,8 +800,19 @@ class MainActivity : Activity() {
         }
         getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString("deepseek_key", key)
-            .putString("zhipu_key", zhipuInput.text.toString().trim())
+            .putString("vision_key", visionKeyInput.text.toString().trim())
+            .putString(
+                "vision_model",
+                visionModelInput.text.toString().trim().ifBlank { Vision.DEFAULT_MODEL },
+            )
+            .putString(
+                "vision_endpoint",
+                visionEndpointInput.text.toString().trim().ifBlank { Vision.DEFAULT_URL },
+            )
+            .putBoolean("vision_thinking", visionThinkingBox.isChecked)
+            .remove("zhipu_key")
             .apply()
+        Vision.applyPrefs(this)
         AgentService.start(this)
         refresh()
     }

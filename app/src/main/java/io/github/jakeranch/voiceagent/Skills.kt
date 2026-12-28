@@ -162,8 +162,7 @@ object Skills {
         return false
     }
 
-    private fun visionKey(h: HandsService): String =
-        h.getSharedPreferences(MainActivity.PREFS, 0).getString("zhipu_key", "").orEmpty()
+    private fun visionKey(h: HandsService): String = Vision.keyFor(h)
 
     /**
      * 微信发消息（视觉版）：找聊天 → 点输入框 → 打字（控件树/无障碍输入/长按粘贴三路）→ 发送。

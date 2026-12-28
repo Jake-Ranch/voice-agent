@@ -61,6 +61,7 @@ class AgentService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         instance = this@AgentService
+        Vision.applyPrefs(applicationContext)
         if (intent?.action == ACTION_STOP) {
             isRunning = false
             stopSelf()
@@ -759,6 +760,19 @@ class AgentService : Service() {
             speak(if (ok) "点发送了" else "没点到发送")
             return
         }
+        // 调试：试视觉 <问题> —— 用当前屏幕截图直接问视觉模型（验证视觉配置/时延）
+        if (cmd.startsWith("试视觉")) {
+            val q = cmd.removePrefix("试视觉").trim()
+                .ifBlank { "用一句中文（不超过30字）描述这张截图；只输出 JSON：{\"summary\":\"...\"}" }
+            val jpeg = HandsService.instance?.screenshotJpeg(1080, 75)
+            val key = Vision.keyFor(this)
+            LogBus.log("试视觉：key=" + (if (key.isBlank()) "无" else "有") + " 截图=" + (jpeg?.size ?: 0) + "B")
+            val t0 = System.currentTimeMillis()
+            val ans = withContext(Dispatchers.IO) { Vision.ask(key, jpeg ?: ByteArray(0), q) }
+            LogBus.log("试视觉(" + (System.currentTimeMillis() - t0) + "ms)：" + (ans ?: "null").replace("\n", " ").take(500))
+            speak(if (ans.isNullOrBlank()) "视觉模型没有回应" else "视觉模型回应了：" + ans.take(60))
+            return
+        }
         if (cmd.contains("读屏") || cmd == "dump") {
             val t = HandsService.instance?.dumpText().orEmpty()
             runCatching { java.io.File(filesDir, "last_dump.txt").writeText(t) }
@@ -1150,10 +1164,9 @@ class AgentService : Service() {
             }
             val err = Shopping.openAndSearch(this, intent.copy(query = shopQuery))
             if (err != null) return err
-            val visionKey = getSharedPreferences(MainActivity.PREFS, 0)
-                .getString("zhipu_key", "").orEmpty()
+            val visionKey = Vision.keyFor(this)
             val res = Shopping.shopByScreenshot(
-                visionKey.ifBlank { apiKey() },
+                visionKey,
                 "买" + shopQuery + "，优先包邮、好评高、7天无理由、旗舰店",
                 intent.specs,
                 select = brief?.select ?: emptyList(),
@@ -1355,7 +1368,7 @@ class AgentService : Service() {
         if (cmd.contains("这是什么") || cmd.contains("这是什么东西") || cmd.contains("识别一下")) {
             val file = CameraCapture.capture(this) ?: return "拍照失败：" + (CameraCapture.lastError ?: "未知原因")
             val jpeg = runCatching { file.readBytes() }.getOrNull() ?: return "照片读不出来"
-            val vKey = prefs().getString("zhipu_key", "").orEmpty()
+            val vKey = Vision.keyFor(this)
             if (vKey.isBlank()) return "拍到了，但没配视觉模型密钥，认不出来"
             val answer = withContext(Dispatchers.IO) {
                 runCatching {
@@ -1377,7 +1390,7 @@ class AgentService : Service() {
             var summary = "拍了一张照片"
             if (timelineOn) {
                 NotesStore.saveShot(this, at, jpeg)
-                val vKey = prefs().getString("zhipu_key", "").orEmpty()
+                val vKey = Vision.keyFor(this)
                 if (vKey.isNotBlank()) {
                     val reply = withContext(Dispatchers.IO) {
                         runCatching {
@@ -1767,7 +1780,7 @@ class AgentService : Service() {
         history: String,
         screen: String,
     ): Verify.Verdict {
-        val visionKey = prefs().getString("zhipu_key", "").orEmpty()
+        val visionKey = Vision.keyFor(this)
         val hands = HandsService.instance
         if (hands != null && visionKey.isNotBlank()) {
             val v = withContext(Dispatchers.IO) {
@@ -1788,7 +1801,7 @@ class AgentService : Service() {
         key: String, cmd: String, history: String, question: String, screenText: String,
     ): Boolean {
         val hands = HandsService.instance ?: return false
-        val visionKey = prefs().getString("zhipu_key", "").orEmpty()
+        val visionKey = Vision.keyFor(this)
         if (visionKey.isBlank()) {
             LogBus.log("没有视觉模型密钥，跳过看截图")
             return false
@@ -1943,7 +1956,8 @@ class AgentService : Service() {
             // 文字回答优先（意图最明确），没有再用语音识别
             val ans = typed?.takeIf { it.isNotBlank() } ?: heard?.takeIf { it.isNotBlank() }
             LogBus.log("追问回答：" + (ans ?: "") + (if (!typed.isNullOrBlank()) "（文字回答）" else ""))
-            if (ans.isNullOrBlank()) {
+            // 只有标点/空白的识别结果（环境杂音，如「。」）不算回答
+            if (ans.isNullOrBlank() || ans.none { it.isLetterOrDigit() }) {
                 // 没回答：清掉这一轮挂着的追问状态，免得下一句被旧查询污染。
                 // 但保留本轮购物候选（lastShop*）60 秒，主人稍后补一句「十字的」还能接上。
                 clearPendingContext(keepShop = true)
@@ -2365,7 +2379,7 @@ class AgentService : Service() {
         val ttsOk = ::speaker.isInitialized && speaker.isReady
         sb.append(if (ttsOk) "朗读正常；" else "朗读不可用；")
         sb.append(if (apiKey().isNotBlank()) "大脑密钥有；" else "缺大脑密钥；")
-        sb.append(if (prefs().getString("zhipu_key", "").orEmpty().isNotBlank()) "视觉密钥有；" else "缺视觉密钥；")
+        sb.append(if (Vision.keyFor(this).isNotBlank()) "视觉密钥有（" + Vision.modelSummary() + "）；" else "缺视觉密钥；")
         sb.append("微信").append(if (has("com.tencent.mm")) "有；" else "没有；")
         sb.append("高德").append(if (has("com.autonavi.minimap")) "有；" else "没有；")
         sb.append("WPS").append(if (has("cn.wps.moffice_eng.xiaomi.lite")) "有。" else "没有。")
@@ -2401,7 +2415,7 @@ class AgentService : Service() {
         NotesStore.saveShot(this, at, jpeg)
         var summary = "屏幕截图"
         var times = emptyList<String>()
-        val visionKey = prefs().getString("zhipu_key", "").orEmpty()
+        val visionKey = Vision.keyFor(this)
         if (visionKey.isNotBlank()) {
             val askPrompt = "请用一句中文（不超过30字）总结这张截图里值得记录的内容；" +
                 "再列出截图里出现的时间/日期节点（例如 明天15:00、12月3日），没有就空数组。" +
